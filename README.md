@@ -8,7 +8,7 @@ Packs in this repository:
 
 | Pack | Category | Tools |
 | --- | --- | --- |
-| Blender | Studio & 3D | 17 |
+| Blender | Studio & 3D | 22 |
 | Figma | Design | 12 |
 | Imaging | Media | 19 |
 | Premiere | Media | 26 |

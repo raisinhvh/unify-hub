@@ -11,6 +11,10 @@
       "tools": [
         "blender_instances",
         "blender_execute",
+        "blender_script",
+        "blender_rig",
+        "blender_pose",
+        "blender_preview_motion",
         "blender_tree",
         "blender_find",
         "blender_properties",
@@ -24,10 +28,11 @@
         "blender_import",
         "blender_save",
         "blender_export_animation",
+        "blender_job_run",
         "blender_job_status",
         "blender_install_addon"
       ],
-      "version": "1.0.0",
+      "version": "1.2.0",
       "updatedAt": 1795559189200,
       "publishedAt": 1793769071525,
       "license": "MIT"

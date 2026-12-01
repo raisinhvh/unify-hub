@@ -1,4 +1,13 @@
 {
+	"files": [
+		"onion_skin.py",
+		"axis_probe.py",
+		"roblox_rig.py",
+		"pose_tools.py",
+		"turntable_camera.py",
+		"bevel_and_weighted_normals.py",
+		"game_ready_cleanup.py"
+	],
 	"steps": [
 		{
 			"id": "blender",

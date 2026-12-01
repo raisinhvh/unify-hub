@@ -1,7 +1,7 @@
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -35,7 +35,7 @@ interface Session {
     late: string[];
 }
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; session: string; op: string; queuedAt: number; startedAt?: number }
-interface Job { id: string; label: string; startedAt: number; finishedAt?: number; result?: unknown; error?: string; done: Promise<void> }
+interface Job { id: string; label: string; startedAt: number; finishedAt?: number; result?: unknown; error?: string; done: Promise<void>; cancel?: () => void; cancelled?: boolean }
 interface State {
     server?: Server;
     ctx?: ToolpackContext;
@@ -55,7 +55,7 @@ interface State {
 }
 
 /** Bump together with ADDON_VERSION inside ADDON_SOURCE whenever the add-on protocol changes. */
-const ADDON_VERSION = 4;
+const ADDON_VERSION = 5;
 const DISCOVERY_DIR = join(homedir(), '.unify', 'blender-bridge');
 /** Healthy sessions always hold a long-poll open, so a short grace period is enough to bridge re-polls. */
 const ONLINE_MS = 6_000;
@@ -398,6 +398,30 @@ function pick(args: Record<string, unknown>, keys: string[]): Record<string, unk
     return sent;
 }
 
+/** Validates and normalizes the fields shared by capture_view, execute capture and script run capture. */
+function capturePayload(source: Record<string, unknown>): Record<string, unknown> {
+    const views = stringList(source, 'views');
+    if (views && (views.length < 1 || views.length > 4)) throw new Error('views must contain 1 to 4 entries.');
+    if (source.size !== undefined) integer(source, 'size', 512, 64, 1024);
+    if (source.padding !== undefined && (typeof source.padding !== 'number' || source.padding < 1 || source.padding > 10)) throw new Error('padding must be a number from 1 to 10.');
+    optionalBoolean(source, 'overlays');
+    const sent = pick(source, ['shading', 'overlays', 'size', 'padding']);
+    const target = stringList(source, 'target');
+    const count = views?.length ?? (target ? 4 : 1);
+    // Tiled images stay near 1536 px wide; larger ones cost tokens without showing more.
+    if (count > 1 && typeof sent.size === 'number' && sent.size > 768) sent.size = 768;
+    if (views) sent.views = views;
+    if (target) sent.target = target;
+    return sent;
+}
+
+function captureArgs(args: Record<string, unknown>): Record<string, unknown> | undefined {
+    const value = args.capture;
+    if (value === undefined || value === null) return undefined;
+    if (!isRecord(value)) throw new Error('capture must be an object with the same fields as blender_capture_view (views, target, shading, overlays, size, padding).');
+    return capturePayload(value);
+}
+
 async function textCommand(args: Record<string, unknown>, op: string, sent: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<unknown> {
     const data = await command(resolveSession(args), op, sent, timeoutMs);
     if (!isRecord(data) || typeof data.text !== 'string') throw new Error('Blender returned an invalid response. Update the add-on with blender_install_addon.');
@@ -465,7 +489,7 @@ function composeTiles(tiles: Tile[]): { width: number; height: number; rgba: Buf
     return { width, height, rgba, cells };
 }
 
-function captureResult(data: unknown): unknown {
+function captureContent(data: unknown): { image: Record<string, unknown>; info: string } {
     if (!isRecord(data) || !Array.isArray(data.views) || !data.views.length) throw new Error('Blender returned no views. Update the add-on with blender_install_addon.');
     const tiles: Tile[] = data.views.map(raw => {
         if (!isRecord(raw) || typeof raw.pixels !== 'string' || !Number.isInteger(raw.width) || !Number.isInteger(raw.height)) throw new Error('Blender returned an invalid view.');
@@ -476,8 +500,13 @@ function captureResult(data: unknown): unknown {
     });
     const { width, height, rgba, cells } = composeTiles(tiles);
     const { views: _views, ...metadata } = data;
-    const text = [`Layout: ${cells.join('; ')}`, `Info: ${JSON.stringify(metadata)}`].join('\n');
-    return { content: [{ type: 'text', text }, { type: 'image', mimeType: 'image/png', data: encodeRgbaPng(width, height, rgba).toString('base64') }] };
+    const info = [`Layout: ${cells.join('; ')}`, `Info: ${JSON.stringify(metadata)}`].join('\n');
+    return { image: { type: 'image', mimeType: 'image/png', data: encodeRgbaPng(width, height, rgba).toString('base64') }, info };
+}
+
+function captureResult(data: unknown): unknown {
+    const { image, info } = captureContent(data);
+    return { content: [{ type: 'text', text: info }, image] };
 }
 
 /** Points at the usual fix for errors agents hit often in bpy code. */
@@ -501,7 +530,7 @@ function formatExecute(data: unknown): unknown {
     return text || 'Code executed successfully (no output). Changes are one undo step in Blender.';
 }
 
-function run(file: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string; code: number | null }> {
+function run(file: string, args: string[], timeoutMs: number, onChild?: (child: ChildProcess) => void): Promise<{ stdout: string; stderr: string; code: number | null }> {
     return new Promise(resolve => {
         const child = execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
             state.children.delete(child);
@@ -509,6 +538,7 @@ function run(file: string, args: string[], timeoutMs: number): Promise<{ stdout:
             resolve({ stdout: String(stdout), stderr: String(stderr || (error && !stdout ? error.message : '')), code });
         });
         state.children.add(child);
+        onChild?.(child);
     });
 }
 
@@ -623,9 +653,381 @@ async function codeProjectMarker(file: string): Promise<string | undefined> {
     }
 }
 
+type ScriptScope = 'project' | 'global' | 'seed';
+
+interface ScriptRoot {
+    scope: ScriptScope;
+    /** Folder the .py files live in. */
+    dir: string;
+    /** Per-root metadata file; seeds keep theirs in the pack data folder. */
+    index: string;
+    seed: boolean;
+}
+
+interface ScriptIndexEntry {
+    verified: boolean;
+    blender: string | null;
+    runs: number;
+    sessions: string[];
+    created: string;
+    lastRun: string | null;
+}
+
+interface ScriptMeta {
+    summary: string;
+    description: string;
+    tags: string[];
+}
+
+interface ScriptListing extends ScriptMeta {
+    name: string;
+    scope: ScriptScope;
+    path: string;
+    verified: boolean;
+    blender: string | null;
+    runs: number;
+    lastRun: string | null;
+    retired: boolean;
+}
+
+interface FoundScript {
+    root: ScriptRoot;
+    path: string;
+    source: string;
+}
+
+const SCRIPT_NAME = /^[a-z0-9_]{1,64}$/;
+const RETIRE_MS = 60 * 24 * 60 * 60_000;
+
+function scriptName(args: Record<string, unknown>): string {
+    const name = requiredString(args, 'name');
+    if (!SCRIPT_NAME.test(name)) throw new Error('name must use lowercase letters, digits and underscores (max 64 characters), e.g. "turntable_camera".');
+    return name;
+}
+
+function globalScriptDir(): string {
+    const home = process.env.UNIFY_HOME || join(homedir(), '.unify');
+    return join(home, 'memory', 'tools', 'blender');
+}
+
+function projectScriptDir(project: string): string {
+    return join(project, '.unify', 'tools', 'blender');
+}
+
+function scriptIndexFile(dir: string): string {
+    return join(dir, 'index.json');
+}
+
+/** Walks up from a folder to the nearest ancestor with a .unify folder (the project root). */
+function nearestUnifyProject(start: string): string | undefined {
+    let dir = resolve(start);
+    for (;;) {
+        if (existsSync(join(dir, '.unify'))) return dir;
+        const parent = dirname(dir);
+        if (parent === dir) return undefined;
+        dir = parent;
+    }
+}
+
+/** The project root that wins script lookups: the project argument, else the open .blend's project. */
+function scriptProjectRoot(args: Record<string, unknown>, session?: Session): string | undefined {
+    const project = optionalString(args, 'project');
+    if (project !== undefined) {
+        if (!isAbsolute(project)) throw new Error('project must be an absolute folder path.');
+        return resolve(project);
+    }
+    if (session?.file) return nearestUnifyProject(dirname(session.file));
+    return undefined;
+}
+
+/** Script roots in precedence order: project, global, then the seed scripts shipped with the pack. */
+function scriptRoots(project?: string): ScriptRoot[] {
+    const roots: ScriptRoot[] = [];
+    if (project) {
+        const dir = projectScriptDir(project);
+        roots.push({ scope: 'project', dir, index: scriptIndexFile(dir), seed: false });
+    }
+    const global = globalScriptDir();
+    roots.push({ scope: 'global', dir: global, index: scriptIndexFile(global), seed: false });
+    const ctx = state.ctx;
+    if (ctx) roots.push({ scope: 'seed', dir: dirname(ctx.dataDir), index: join(ctx.dataDir, 'scripts-index.json'), seed: true });
+    return roots;
+}
+
+/** Resolves the session when one is available, without failing list/read on multi-session hubs. */
+function trySession(args: Record<string, unknown>): Session | undefined {
+    try {
+        return resolveSession(args);
+    } catch {
+        return undefined;
+    }
+}
+
+async function readScriptIndex(root: ScriptRoot): Promise<Record<string, ScriptIndexEntry>> {
+    let raw: unknown;
+    try {
+        raw = JSON.parse(await readFile(root.index, 'utf8'));
+    } catch {
+        return {};
+    }
+    if (!isRecord(raw)) return {};
+    const index: Record<string, ScriptIndexEntry> = {};
+    for (const [name, value] of Object.entries(raw)) {
+        if (!isRecord(value)) continue;
+        index[name] = {
+            verified: value.verified === true,
+            blender: typeof value.blender === 'string' ? value.blender : null,
+            runs: typeof value.runs === 'number' && Number.isFinite(value.runs) ? value.runs : 0,
+            sessions: Array.isArray(value.sessions) ? value.sessions.filter((item): item is string => typeof item === 'string').slice(-10) : [],
+            created: typeof value.created === 'string' ? value.created : '',
+            lastRun: typeof value.lastRun === 'string' ? value.lastRun : null,
+        };
+    }
+    return index;
+}
+
+async function writeScriptIndex(root: ScriptRoot, index: Record<string, ScriptIndexEntry>): Promise<void> {
+    await mkdir(dirname(root.index), { recursive: true });
+    await writeFile(root.index, JSON.stringify(index, null, 2) + '\n', 'utf8');
+}
+
+function scriptDocstring(source: string): string {
+    const match = /^\s*("""|''')([\s\S]*?)\1/.exec(source);
+    return match ? match[2] : '';
+}
+
+/** Reads the summary, description and tags from a script's module docstring, without running Python. */
+function parseScriptDoc(source: string): ScriptMeta {
+    const doc = scriptDocstring(source);
+    if (!doc) return { summary: '', description: '', tags: [] };
+    const lines = doc.split(/\r?\n/);
+    const first = lines[0]?.trim() ?? '';
+    const summary = oneLine(first.replace(/^[A-Za-z0-9_]+\s*[\u2014\u2013-]\s*/, ''), 200);
+    const description: string[] = [];
+    const tags: string[] = [];
+    let section: 'description' | 'tags' | 'other' = 'other';
+    for (const raw of lines.slice(1)) {
+        const line = raw.trim();
+        if (/^description\s*:/i.test(line)) {
+            section = 'description';
+            const rest = line.replace(/^description\s*:/i, '').trim();
+            if (rest) description.push(rest);
+            continue;
+        }
+        if (/^tags\s*:/i.test(line)) {
+            section = 'tags';
+            for (const tag of line.replace(/^tags\s*:/i, '').replace(/[[\]]/g, '').split(/[,\s]+/)) if (tag) tags.push(tag.toLowerCase());
+            continue;
+        }
+        if (/^params\s*:/i.test(line)) {
+            section = 'other';
+            continue;
+        }
+        if (section === 'description' && line) description.push(line);
+    }
+    return { summary: summary || oneLine(description.join(' '), 200), description: oneLine(description.join(' '), 400), tags: [...new Set(tags)] };
+}
+
+function hasBuild(source: string): boolean {
+    return /(^|\n)def\s+build\s*\(/.test(source);
+}
+
+function retired(entry: ScriptIndexEntry | undefined): boolean {
+    if (!entry?.lastRun) return false;
+    const last = Date.parse(entry.lastRun);
+    return Number.isFinite(last) && Date.now() - last > RETIRE_MS;
+}
+
+function oneLine(text: string, limit = 160): string {
+    const single = text.replace(/\s+/g, ' ').trim();
+    return single.length > limit ? single.slice(0, limit - 1) + '\u2026' : single;
+}
+
+async function listScripts(roots: ScriptRoot[]): Promise<ScriptListing[]> {
+    const listed = new Set<string>();
+    const listings: ScriptListing[] = [];
+    for (const root of roots) {
+        let names: string[];
+        try {
+            names = (await readdir(root.dir)).filter(name => name.endsWith('.py')).sort();
+        } catch {
+            continue;
+        }
+        const index = await readScriptIndex(root);
+        for (const file of names) {
+            const name = file.slice(0, -3);
+            if (!SCRIPT_NAME.test(name) || listed.has(name)) continue;
+            const path = join(root.dir, file);
+            let source: string;
+            try {
+                source = await readFile(path, 'utf8');
+            } catch {
+                continue;
+            }
+            if (!hasBuild(source)) continue;
+            listed.add(name);
+            const meta = parseScriptDoc(source);
+            const entry = index[name];
+            listings.push({
+                name, scope: root.scope, path, ...meta,
+                verified: entry?.verified === true, blender: entry?.blender ?? null, runs: entry?.runs ?? 0,
+                lastRun: entry?.lastRun ?? null, retired: retired(entry),
+            });
+        }
+    }
+    return listings;
+}
+
+/** Finds the highest-precedence script by name; lookups never fall through to a lower root. */
+async function findScript(roots: ScriptRoot[], name: string): Promise<FoundScript | undefined> {
+    for (const root of roots) {
+        const path = join(root.dir, `${name}.py`);
+        let source: string;
+        try {
+            source = await readFile(path, 'utf8');
+        } catch {
+            continue;
+        }
+        if (!hasBuild(source)) continue;
+        return { root, path, source };
+    }
+    return undefined;
+}
+
+/** Updates a script's index after a successful run: first success verifies it with the Blender version. */
+async function recordScriptRun(root: ScriptRoot, name: string, session: Session): Promise<void> {
+    const index = await readScriptIndex(root);
+    const previous = index[name];
+    const now = new Date().toISOString();
+    const entry: ScriptIndexEntry = previous ?? { verified: false, blender: null, runs: 0, sessions: [], created: now, lastRun: null };
+    entry.runs += 1;
+    entry.sessions = [...entry.sessions.filter(id => id !== session.id), session.id].slice(-10);
+    entry.lastRun = now;
+    if (!entry.verified) {
+        entry.verified = true;
+        entry.blender = session.blender;
+    }
+    index[name] = entry;
+    await writeScriptIndex(root, index);
+}
+
+const IMAGE_MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+
+/** Reads the files named on IMAGE: lines into Unify image blocks. */
+async function imageBlocks(paths: string[]): Promise<{ blocks: Array<Record<string, unknown>>; notes: string[] }> {
+    const blocks: Array<Record<string, unknown>> = [];
+    const notes: string[] = [];
+    for (const path of [...new Set(paths)]) {
+        if (!isAbsolute(path)) {
+            notes.push(`Image path is not absolute, so it was not attached: ${path}`);
+            continue;
+        }
+        const mimeType = IMAGE_MIME[extname(path).toLowerCase()];
+        if (!mimeType) {
+            notes.push(`Not an image file Unify can show (${extname(path) || 'no extension'}): ${path}`);
+            continue;
+        }
+        let data: Buffer;
+        try {
+            data = await readFile(path);
+        } catch {
+            notes.push(`Image file does not exist: ${path}`);
+            continue;
+        }
+        blocks.push({ type: 'image', mimeType, data: data.toString('base64') });
+    }
+    return { blocks, notes };
+}
+
+function imagePaths(text: string): string[] {
+    return [...text.matchAll(/^IMAGE:\s*(.+?)\s*$/gm)].map(match => match[1]).filter(path => path.length > 0);
+}
+
+/**
+ * Runs a library script by name exactly like blender_script action "run": highest-precedence root
+ * (project > global > seed), the same script_run op, IMAGE: blocks, capture and index.json run stats.
+ * The named wrappers (blender_rig, blender_pose, blender_preview_motion) use this instead of their own Python.
+ */
+async function runLibraryScript(args: Record<string, unknown>, name: string, params: Record<string, unknown>): Promise<unknown> {
+    const session = resolveSession(args);
+    const project = scriptProjectRoot(args, session);
+    const roots = scriptRoots(project);
+    const found = await findScript(roots, name);
+    if (!found) throw new Error(`The "${name}" script was not found in the project, global or seed library. Reinstall the Blender toolpack, or save a "${name}" script with blender_script.`);
+    const capture = captureArgs(args);
+    const sent: Record<string, unknown> = { path: found.path, roots: roots.map(root => root.dir), params };
+    if (capture) sent.capture = capture;
+    let data: unknown;
+    try {
+        data = await command(session, 'script_run', sent, 55_000);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const hint = executeHint(message);
+        return { content: [{ type: 'text', text: `Error:\n${message}${hint ? `\n\n${hint}` : ''}` }], isError: true };
+    }
+    if (!isRecord(data) || typeof data.text !== 'string') throw new Error('Blender returned an invalid response.');
+    const { blocks, notes } = await imageBlocks(imagePaths(data.text));
+    const captureError = typeof data.capture_error === 'string' ? `Capture failed: ${data.capture_error}` : '';
+    if (isRecord(data.capture)) {
+        const { image, info } = captureContent(data.capture);
+        blocks.push(image);
+        notes.push(info);
+    }
+    await recordScriptRun(found.root, name, session);
+    const header = `Ran script "${name}" (${found.root.scope}) in ${label(session)}.`;
+    const body = [header, data.text, ...notes, captureError].filter(Boolean).join('\n\n');
+    return { content: [{ type: 'text', text: body }, ...blocks] };
+}
+
+function optionalNumber(args: Record<string, unknown>, name: string): number | undefined {
+    const value = args[name];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`${name} must be a finite number.`);
+    return value;
+}
+
+function optionalInteger(args: Record<string, unknown>, name: string, min: number, max: number): number | undefined {
+    const value = args[name];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer from ${min} to ${max}.`);
+    return value;
+}
+
+function numberTuple(value: unknown, length: number, name: string): number[] {
+    if (!Array.isArray(value) || value.length !== length || value.some(item => typeof item !== 'number' || !Number.isFinite(item))) {
+        throw new Error(`${name} must be an array of ${length} finite numbers.`);
+    }
+    return value as number[];
+}
+
+/** Reads a string enum argument, defaulting when absent, and rejects anything outside `allowed`. */
+function enumValue(args: Record<string, unknown>, name: string, allowed: string[], fallback?: string): string | undefined {
+    const value = optionalString(args, name) ?? fallback;
+    if (value !== undefined && !allowed.includes(value)) throw new Error(`${name} must be one of: ${allowed.join(', ')}.`);
+    return value;
+}
+
 const instanceSchema = { type: 'string', description: 'Which Blender session to use (instance id, pid, or .blend file name). Required only when several sessions are connected; see blender_instances.' };
 const targetSchema = { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 200, description: 'Object names, collection names (all objects inside), "$selection" or "$all". Prefer names: the selection is shared with the user and other agents.' };
 const codeWorkspaceSchema = { type: 'boolean', default: false, description: 'Allow writing inside a code project folder. Only set this when the user explicitly asked for that location.' };
+const captureFields = {
+    views: { type: 'array', items: { type: 'string', enum: ['current', 'camera', 'front', 'back', 'right', 'left', 'top', 'bottom', 'iso'] }, minItems: 1, maxItems: 4 },
+    target: targetSchema,
+    shading: { type: 'string', enum: ['solid', 'wireframe', 'material', 'rendered'] },
+    overlays: { type: 'boolean', default: false },
+    size: { type: 'integer', minimum: 64, maximum: 1024, description: 'Longest edge of each view in pixels. Default 768 for one view, 512 per tile otherwise (at most 768 per tile).' },
+    padding: { type: 'number', minimum: 1, maximum: 10, default: 1.1, description: 'Framing margin for preset views (1 = tight).' },
+};
+const captureSchema = {
+    type: 'object', additionalProperties: false,
+    description: 'Also draw the viewport after the code runs, with the same fields as blender_capture_view, and return the image with the text.',
+    properties: captureFields,
+};
+const scriptLookupFields = {
+    instance: instanceSchema,
+    project: { type: 'string', description: 'Absolute project folder (the one containing .unify) for script lookup. Defaults to the nearest .unify ancestor of the open .blend.' },
+    capture: captureSchema,
+};
 
 const pack: ToolpackDefinition = {
     name: 'blender',
@@ -700,19 +1102,343 @@ const pack: ToolpackDefinition = {
         },
         {
             name: 'execute',
-            description: 'Run Python inside Blender on the main thread with bpy, bmesh, mathutils, Vector, Matrix, C (bpy.context) and D (bpy.data) preloaded. print() output and the value of a trailing expression are returned. Variables do not persist between calls. Operators (bpy.ops) run with the largest 3D Viewport as context. Changes are pushed as one undo step after the call. Selection, active object, mode and undo history are shared with the user and other agents: look objects up by name instead of relying on them, and never undo. In Edit Mode, obj.data is stale; use bmesh.from_edit_mesh(obj.data) or obj.update_from_editmode(). Blender is Z-up and uses meters. Python cannot be interrupted: keep each call well under the timeout.',
+            description: 'Run Python inside Blender on the main thread with bpy, bmesh, mathutils, Vector, Matrix, C (bpy.context) and D (bpy.data) preloaded. print() output and the value of a trailing expression are returned. Variables do not persist between calls unless you pass namespace: then globals persist in that named namespace across calls (cleared when a file is loaded, by reset: true, or after 30 minutes idle). Pass capture to also see the result in the same call instead of calling blender_capture_view afterwards. Operators (bpy.ops) run with the largest 3D Viewport as context. Changes are pushed as one undo step after the call. Selection, active object, mode and undo history are shared with the user and other agents: look objects up by name instead of relying on them, and never undo. In Edit Mode, obj.data is stale; use bmesh.from_edit_mesh(obj.data) or obj.update_from_editmode(). Blender is Z-up and uses meters. Python cannot be interrupted: keep each call well under the timeout.',
             inputSchema: {
                 type: 'object', required: ['code'], properties: {
                     instance: instanceSchema,
                     code: { type: 'string', description: 'Python source (max 200000 bytes).' },
                     timeoutSeconds: { type: 'integer', minimum: 1, maximum: 55, default: 50 },
+                    namespace: { type: 'string', description: 'Named global namespace to keep this call\'s variables and functions for later calls (for example "rig"). Omit for a fresh, stateless namespace.' },
+                    reset: { type: 'boolean', default: false, description: 'Clear the named namespace before running (or every namespace when namespace is omitted).' },
+                    capture: captureSchema,
                 },
             },
             async run(args) {
                 const code = requiredString(args, 'code');
                 if (Buffer.byteLength(code, 'utf8') > 200_000) throw new Error('code must be at most 200000 bytes.');
                 const timeout = integer(args, 'timeoutSeconds', 50, 1, 55) * 1000;
-                return formatExecute(await command(resolveSession(args), 'execute', { code }, timeout));
+                const namespace = optionalString(args, 'namespace');
+                if (namespace !== undefined && !/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(namespace)) throw new Error('namespace must be 1-64 characters: letters, digits, underscore, dot or dash, starting with a letter or underscore.');
+                const reset = optionalBoolean(args, 'reset');
+                const sent: Record<string, unknown> = { code };
+                if (namespace !== undefined) sent.namespace = namespace;
+                if (reset) sent.reset = true;
+                const capture = captureArgs(args);
+                if (capture) sent.capture = capture;
+                const data = await command(resolveSession(args), 'execute', sent, timeout);
+                const result = formatExecute(data);
+                // formatExecute returns an error result object for failures; only successful runs can carry an image.
+                if (typeof result !== 'string') return result;
+                const captureError = isRecord(data) && typeof data.capture_error === 'string' ? `\n\nCapture failed: ${data.capture_error}` : '';
+                if (!isRecord(data) || !data.capture) return captureError ? `${result}${captureError}` : result;
+                const { image, info } = captureContent(data.capture);
+                return { content: [{ type: 'text', text: `${result}${captureError}\n\n${info}` }, image] };
+            },
+        },
+        {
+            name: 'script',
+            description: 'Save, list, read, run and delete reusable Blender Python scripts. A script is a .py file with a docstring (summary, "description:", "tags:") and a build(**params) function that does one complete job and returns a text summary; IMAGE: <absolute png path> lines in that summary are returned as images. Run a saved script instead of rewriting the same code: save after a successful one-off execute, then call it by name with params. Scripts live in the project (.unify/tools/blender), the global library, or ship as seed scripts; the first root with the name wins. action "promote" moves a verified project script into the global library. list hides scripts not run for 60 days unless includeRetired is true.',
+            inputSchema: {
+                type: 'object', required: ['action'], properties: {
+                    action: { type: 'string', enum: ['list', 'read', 'save', 'run', 'delete', 'promote'] },
+                    instance: instanceSchema,
+                    name: { type: 'string', description: 'Script name (lowercase letters, digits, underscores), without .py.' },
+                    code: { type: 'string', description: 'Script source for action save. It must define def build(**params): and should start with a docstring summarizing it.' },
+                    params: { type: 'object', description: 'Keyword arguments for build() when action is run.' },
+                    capture: captureSchema,
+                    project: { type: 'string', description: 'Absolute project folder (the one containing .unify). Defaults to the nearest .unify ancestor of the open .blend.' },
+                    scope: { type: 'string', enum: ['project', 'global'], description: 'Where save writes. Defaults to project when a project root is found, else global.' },
+                    query: { type: 'string', description: 'list: only scripts whose name, summary, description or tags contain this text.' },
+                    tags: { type: 'array', items: { type: 'string' }, description: 'list: only scripts with all of these tags.' },
+                    includeRetired: { type: 'boolean', default: false, description: 'list: also show scripts not run for 60 days.' },
+                    overwrite: { type: 'boolean', default: false, description: 'save/promote: replace an existing file.' },
+                },
+            },
+            async run(args) {
+                const action = requiredString(args, 'action');
+                if (!['list', 'read', 'save', 'run', 'delete', 'promote'].includes(action)) throw new Error('action must be list, read, save, run, delete or promote.');
+                const session = trySession(args);
+                const project = scriptProjectRoot(args, session);
+                const roots = scriptRoots(project);
+
+                if (action === 'list') {
+                    const listings = await listScripts(roots);
+                    const includeRetired = optionalBoolean(args, 'includeRetired') ?? false;
+                    const query = optionalString(args, 'query')?.toLowerCase();
+                    const tags = (stringList(args, 'tags') ?? []).map(tag => tag.toLowerCase());
+                    const matches = listings.filter(item => {
+                        if (!includeRetired && item.retired) return false;
+                        if (tags.some(tag => !item.tags.includes(tag))) return false;
+                        if (!query) return true;
+                        return [item.name, item.summary, item.description, ...item.tags].some(text => text.toLowerCase().includes(query));
+                    });
+                    const hidden = listings.filter(item => item.retired && !includeRetired).length;
+                    if (!matches.length) {
+                        const where = roots.map(root => `${root.scope} ${root.dir}`).join(', ');
+                        const retiredNote = hidden ? ` ${hidden} retired script${hidden === 1 ? '' : 's'} hidden (not run in 60 days); pass includeRetired: true to show them.` : '';
+                        return `No scripts match. Roots searched: ${where}. Save one with blender_script action "save".${retiredNote}`;
+                    }
+                    matches.sort((a, b) => Number(b.verified) - Number(a.verified) || a.name.localeCompare(b.name));
+                    const lines = matches.map(item => `${item.name} | ${item.scope} | ${item.verified ? 'verified' : 'unverified'} | ${item.runs} run${item.runs === 1 ? '' : 's'} | ${item.summary || '(no summary)'} | tags: ${item.tags.join(', ') || 'none'}`);
+                    if (hidden) lines.push(`${hidden} retired script${hidden === 1 ? '' : 's'} hidden (not run in 60 days); pass includeRetired: true to show them.`);
+                    return lines.join('\n');
+                }
+
+                if (action === 'read') {
+                    const name = scriptName(args);
+                    const found = await findScript(roots, name);
+                    if (!found) throw new Error(`No script named "${name}". Call blender_script with action "list" to see the library.`);
+                    return `Script "${name}" (${found.root.scope}) at ${found.path}\n\n${found.source}`;
+                }
+
+                if (action === 'save') {
+                    const name = scriptName(args);
+                    const code = requiredString(args, 'code');
+                    if (!hasBuild(code)) throw new Error('A script must define def build(**params): so it can be run by name.');
+                    const scope = optionalString(args, 'scope') ?? (project ? 'project' : 'global');
+                    if (scope !== 'project' && scope !== 'global') throw new Error('scope must be project or global.');
+                    if (scope === 'project' && !project) throw new Error('No project root found. Pass project: <absolute folder containing .unify>, or save with scope "global".');
+                    const root = roots.find(item => item.scope === scope);
+                    if (!root) throw new Error(`No ${scope} script root is available.`);
+                    const path = join(root.dir, `${name}.py`);
+                    if (existsSync(path) && !optionalBoolean(args, 'overwrite')) throw new Error(`${path} already exists. Pass overwrite: true to replace it.`);
+                    await mkdir(root.dir, { recursive: true });
+                    const index = await readScriptIndex(root);
+                    const previous = index[name];
+                    const now = new Date().toISOString();
+                    index[name] = {
+                        verified: false, blender: null, runs: previous?.runs ?? 0, sessions: previous?.sessions ?? [],
+                        created: previous?.created || now, lastRun: previous?.lastRun ?? null,
+                    };
+                    await writeFile(path, code.endsWith('\n') ? code : code + '\n', 'utf8');
+                    await writeScriptIndex(root, index);
+                    return `Saved script "${name}" (${scope}) at ${path}. It is unverified until its first successful run.`;
+                }
+
+                if (action === 'delete') {
+                    const name = scriptName(args);
+                    const found = await findScript(roots, name);
+                    if (!found) throw new Error(`No script named "${name}". Call blender_script with action "list" to see the library.`);
+                    if (found.root.seed) throw new Error('Seed scripts ship with the toolpack and cannot be deleted. Save your own copy under another name, or edit it in the pack.');
+                    await rm(found.path, { force: true });
+                    const index = await readScriptIndex(found.root);
+                    delete index[name];
+                    await writeScriptIndex(found.root, index);
+                    return `Deleted script "${name}" (${found.root.scope}) at ${found.path}.`;
+                }
+
+                if (action === 'promote') {
+                    const name = scriptName(args);
+                    if (!project) throw new Error('promote needs a project root: open a .blend inside a .unify project, or pass project.');
+                    const projectRoot = roots.find(item => item.scope === 'project');
+                    if (!projectRoot) throw new Error('No project script root is available.');
+                    const projectIndex = await readScriptIndex(projectRoot);
+                    const entry = projectIndex[name];
+                    if (!entry) throw new Error(`No project script named "${name}". Only project scripts can be promoted.`);
+                    if (!entry.verified) throw new Error(`Script "${name}" has not succeeded yet, so it is unverified. Run it successfully first.`);
+                    const source = join(projectRoot.dir, `${name}.py`);
+                    if (!existsSync(source)) throw new Error(`Project index lists "${name}", but ${source} does not exist.`);
+                    const globalRoot = roots.find(item => item.scope === 'global');
+                    if (!globalRoot) throw new Error('No global script root is available.');
+                    const target = join(globalRoot.dir, `${name}.py`);
+                    if (existsSync(target) && !optionalBoolean(args, 'overwrite')) throw new Error(`${target} already exists. Pass overwrite: true to replace it.`);
+                    const globalIndex = await readScriptIndex(globalRoot);
+                    await mkdir(globalRoot.dir, { recursive: true });
+                    await copyFile(source, target);
+                    globalIndex[name] = entry;
+                    await writeScriptIndex(globalRoot, globalIndex);
+                    await rm(source, { force: true });
+                    delete projectIndex[name];
+                    await writeScriptIndex(projectRoot, projectIndex);
+                    return `Promoted script "${name}" from the project to the global library at ${target}.`;
+                }
+
+                const name = scriptName(args);
+                if (args.params !== undefined && !isRecord(args.params)) throw new Error('params must be an object of build() keyword arguments.');
+                return runLibraryScript(args, name, args.params ?? {});
+            },
+        },
+        {
+            name: 'rig',
+            description: 'Build or check a Blender armature that matches a Roblox Motor6D rig (R6, R15 or a custom joint table). "build" creates one bone per Motor6D Part1 (bones named after Part1, root bone HumanoidRootPart), each bone head at the joint pivot and its rest frame equal to the Motor6D C0 frame in world; 1 Blender unit = 1 stud, plus a block mesh per part, bone-parented. The rig faces +Y with character-right +X, stored in the armature custom property unify_forward. Exports round-trip with roblox_import_animation using space "bone", studsPerMeter 1 and rootPose UNSET (the root bone is already HumanoidRootPart; setting rootPose nests it twice). "check" reports per expected joint whether the bone exists, has the right parent, and how far its pivot (studs) and rest orientation (degrees) are from the Roblox joint frame.',
+            inputSchema: {
+                type: 'object', properties: {
+                    ...scriptLookupFields,
+                    action: { type: 'string', enum: ['build', 'check'], default: 'build', description: 'build creates the armature and part meshes; check inspects an existing armature.' },
+                    kind: { type: 'string', enum: ['R6', 'R15'], description: 'Rig layout. build defaults to R6; check guesses from the bone names when omitted.' },
+                    name: { type: 'string', description: 'Armature object name for build (default "<kind>Rig").' },
+                    location: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3, description: 'Ground point under the rig [x, y, z] in Blender units.' },
+                    armature: { type: 'string', description: 'Armature object to check (default: the only armature in the scene).' },
+                    joints: { type: ['object', 'array'], description: 'Custom joint table: {rig, root, rootHeight, parts, joints:[{joint, part0, part1, c0, c1}]}, or a bare list of joint dicts. C0/C1 are Roblox CFrame components (x,y,z,R00..R22) in studs.' },
+                    replace: { type: 'boolean', default: false, description: 'build: delete an existing object called name (and its bone-parented children) first.' },
+                    face: { type: 'boolean', default: true, description: 'build: add a dark face plate on the Head front.' },
+                    tolerance_studs: { type: 'number', minimum: 0, description: 'check: pivot distance tolerance in studs (default 0.01).' },
+                    tolerance_degrees: { type: 'number', minimum: 0, description: 'check: rest orientation tolerance in degrees (default 0.5).' },
+                },
+            },
+            async run(args) {
+                const action = enumValue(args, 'action', ['build', 'check'], 'build');
+                enumValue(args, 'kind', ['R6', 'R15']);
+                const name = optionalString(args, 'name');
+                if (name !== undefined && !name.trim()) throw new Error('name must be a non-empty string.');
+                if (args.location !== undefined) numberTuple(args.location, 3, 'location');
+                if (args.joints !== undefined) {
+                    const joints = args.joints;
+                    const validArray = Array.isArray(joints) && joints.length > 0 && joints.every(item => isRecord(item));
+                    if (!isRecord(joints) && !validArray) throw new Error('joints must be an object ({rig, parts, joints}) or a non-empty array of joint objects.');
+                }
+                optionalBoolean(args, 'replace');
+                optionalBoolean(args, 'face');
+                for (const key of ['tolerance_studs', 'tolerance_degrees']) {
+                    const value = optionalNumber(args, key);
+                    if (value !== undefined && value < 0) throw new Error(`${key} must be at least 0.`);
+                }
+                const params = pick(args, ['action', 'kind', 'name', 'location', 'armature', 'joints', 'replace', 'face', 'tolerance_studs', 'tolerance_degrees']);
+                params.action = action;
+                return runLibraryScript(args, 'roblox_rig', params);
+            },
+        },
+        {
+            name: 'pose',
+            description: 'Pose and key any armature in character-relative terms, and move poses between Blender and the shared animation library. "key" keys [{frame, pose: {bone: {swing, spread, twist, offset}}, easing}]: swing moves a limb tip forward (+), spread moves it character-outward (+), twist turns it, offset is a joint translation in scene units. "load" applies a library pose (Joints = Motor6D.Transform CFrames) to bones with the same Roblox part names, "save" writes the current frame as a library pose, "mirror" flips a frame or library pose left <-> right (or copies one side), and "list" filters the pose library by query, tag, rig or category. Library: global ${UNIFY_HOME or ~/.unify}/memory/tools/animation-library, project <P>/.unify/animation-tools/library; project wins on a name clash.',
+            inputSchema: {
+                type: 'object', required: ['action'], properties: {
+                    ...scriptLookupFields,
+                    action: { type: 'string', enum: ['key', 'load', 'save', 'mirror', 'list'], description: 'What to do.' },
+                    armature: { type: 'string', description: 'Armature object name (default: the only armature in the scene).' },
+                    keys: {
+                        type: 'array',
+                        description: 'key: one entry per keyed frame.',
+                        items: {
+                            type: 'object',
+                            required: ['frame', 'pose'],
+                            properties: {
+                                frame: { type: 'number', description: 'Frame to key.' },
+                                easing: { type: 'string', description: 'Easing leaving this key: Constant, Linear, Bezier, Blender (CUBIC/EASE_OUT) or Roblox (CubicV2/InOut) style. Omitted = Blender default (Bezier).' },
+                                pose: {
+                                    type: 'object',
+                                    description: 'Bone name to {swing, spread, twist, offset}; swing/spread/twist in degrees, offset [forward, up, right] in scene units.',
+                                    additionalProperties: {
+                                        type: 'object',
+                                        additionalProperties: false,
+                                        properties: {
+                                            swing: { type: 'number' },
+                                            spread: { type: 'number' },
+                                            twist: { type: 'number' },
+                                            offset: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    easing: { type: 'string', description: 'Default easing for all key entries.' },
+                    forward: { type: 'string', enum: ['-Y', '+Y', '-X', '+X'], description: 'Character facing in world; overrides the axis map and the armature unify_forward property.' },
+                    name: { type: 'string', description: 'load/save/mirror: library pose name. Required for load and save.' },
+                    frame: { type: 'integer', description: 'load/save/mirror: frame to key or read (default current frame).' },
+                    source_frame: { type: 'integer', description: 'mirror: frame to read the pose from (default frame).' },
+                    side: { type: 'string', enum: ['left_to_right', 'right_to_left'], description: 'mirror: copy one side onto the other; omit to flip the whole pose.' },
+                    bones: { type: 'array', items: { type: 'string' }, description: 'Only these bone names (load/save/mirror).' },
+                    rename: { type: 'object', description: 'load/save: {library joint name: bone name} for rigs with other bone names.' },
+                    weight: { type: 'number', minimum: 0, maximum: 1, description: 'load: blend from the current pose toward the library pose (default 1).' },
+                    key: { type: 'boolean', description: 'load/mirror: insert keyframes (default true); false only sets the pose.' },
+                    description: { type: 'string', description: 'save: library description.' },
+                    tags: { type: 'array', items: { type: 'string' }, description: 'save: library tags.' },
+                    category: { type: 'string', description: 'save: Category (combat, locomotion, idle, emote, interaction, hold, sit, misc); list: filter by category.' },
+                    rig: { type: 'string', description: 'save: R6, R15 or a custom rig name; list: filter by rig.' },
+                    scope: { type: 'string', enum: ['global', 'project'], description: 'save: which library to write (default global).' },
+                    overwrite: { type: 'boolean', description: 'save: replace an existing pose with the same name.' },
+                    query: { type: 'string', description: 'list: only poses matching this text.' },
+                    tag: { type: 'string', description: 'list: only poses with this tag.' },
+                    limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list: maximum poses to show (default 100).' },
+                },
+            },
+            async run(args) {
+                const action = requiredString(args, 'action');
+                if (!['key', 'load', 'save', 'mirror', 'list'].includes(action)) throw new Error('action must be key, load, save, mirror or list.');
+                const name = optionalString(args, 'name');
+                if ((action === 'load' || action === 'save') && (name === undefined || !name.trim())) throw new Error(`name is required when action is ${action}.`);
+                if (action === 'key') {
+                    if (!Array.isArray(args.keys) || args.keys.length === 0) throw new Error('keys must be a non-empty array of {frame, pose} objects when action is key.');
+                    for (const [index, item] of args.keys.entries()) {
+                        if (!isRecord(item)) throw new Error(`keys[${index}] must be an object with frame and pose.`);
+                        if (typeof item.frame !== 'number' || !Number.isFinite(item.frame)) throw new Error(`keys[${index}].frame must be a number.`);
+                        if (!isRecord(item.pose)) throw new Error(`keys[${index}].pose must be an object of bone names to pose values.`);
+                        if (item.easing !== undefined) optionalString(item, 'easing');
+                    }
+                }
+                enumValue(args, 'forward', ['-Y', '+Y', '-X', '+X']);
+                enumValue(args, 'side', ['left_to_right', 'right_to_left']);
+                enumValue(args, 'scope', ['global', 'project']);
+                optionalInteger(args, 'frame', -1_000_000, 1_000_000);
+                optionalInteger(args, 'source_frame', -1_000_000, 1_000_000);
+                optionalInteger(args, 'limit', 1, 200);
+                optionalBoolean(args, 'key');
+                optionalBoolean(args, 'overwrite');
+                const weight = optionalNumber(args, 'weight');
+                if (weight !== undefined && (weight < 0 || weight > 1)) throw new Error('weight must be from 0 to 1.');
+                if (args.rename !== undefined && !isRecord(args.rename)) throw new Error('rename must be an object of {joint name: bone name}.');
+                const params = pick(args, ['action', 'armature', 'keys', 'easing', 'forward', 'name', 'frame', 'source_frame', 'side', 'bones', 'rename', 'weight', 'key', 'description', 'tags', 'category', 'rig', 'scope', 'overwrite', 'query', 'tag', 'limit']);
+                return runLibraryScript(args, 'pose_tools', params);
+            },
+        },
+        {
+            name: 'preview_motion',
+            description: 'Review an animation as one time-coloured image instead of scrubbing captures: onion skin (blue start -> red end), effector trails (one dot per frame, so spacing is speed) and a labelled contact sheet. Returns the PNG(s) plus the C3 summary: sampled frames, per-effector peak speed and abrupt starts/stops, per-bone angular spikes, and planted-foot drift. Use it to judge motion (spacing, arcs, abrupt starts/stops, foot drift) for R6/R15/custom armatures and loose part rigs.',
+            inputSchema: {
+                type: 'object', properties: {
+                    ...scriptLookupFields,
+                    target: { type: ['string', 'array'], items: { type: 'string' }, description: 'Armature or object names to draw and trail (children and deformed meshes included). Default: every visible drawable object.' },
+                    frame_start: { type: 'integer', description: 'First frame (default scene range start).' },
+                    frame_end: { type: 'integer', description: 'Last frame (default scene range end).' },
+                    count: { type: 'integer', minimum: 2, maximum: 60, description: 'Frames to sample evenly (default 12).' },
+                    step: { type: 'integer', minimum: 1, description: 'Sample every Nth frame instead of count.' },
+                    frames: { type: 'array', items: { type: 'integer' }, description: 'Exact frames to sample instead of count/step.' },
+                    key_frames: { type: 'array', items: { type: 'integer' }, description: 'Frames drawn stronger and outlined. Default: keyed frames when 16 or fewer, else first and last.' },
+                    modes: { type: 'array', items: { type: 'string', enum: ['onion', 'trails', 'sheet'] }, description: 'What to draw (default ["onion", "trails"]). sheet adds a second labelled PNG.' },
+                    views: { type: 'array', items: { type: 'string', enum: ['front', 'right', 'left', 'back', 'top'] }, description: 'Camera views (default ["front", "right"]).' },
+                    bones: { type: 'array', items: { type: 'string' }, description: 'Bone names to trail instead of the automatic hands/feet/head.' },
+                    trails: { type: 'array', items: { type: 'array' }, description: 'Explicit trails: [object name, [x,y,z] local point] or [armature name, bone name].' },
+                    size: { type: 'integer', minimum: 128, maximum: 2048, description: 'Pixels per view (default 512).' },
+                    ghost_alpha: { type: 'number', minimum: 0, maximum: 1, description: 'Fill opacity of in-between poses (default 0.18).' },
+                    key_alpha: { type: 'number', minimum: 0, maximum: 1, description: 'Fill opacity of key poses (default 0.45).' },
+                    forward: { type: 'string', enum: ['-Y', '+Y', '-X', '+X'], description: 'Direction the character faces (default "-Y").' },
+                    plant_height: { type: 'number', minimum: 0, description: 'A foot within this height of its lowest point counts as planted (default 3% of character height).' },
+                    ground_speed: { type: 'number', description: 'Units/frame the ground moves under an in-place locomotion cycle (default 0).' },
+                    out: { type: 'string', description: 'Absolute output PNG path (default //exports/onion_<action>.png, or the temp folder when unsaved).' },
+                },
+            },
+            async run(args) {
+                const target = args.target;
+                if (target !== undefined && typeof target !== 'string' && (!Array.isArray(target) || target.length === 0 || target.some(item => typeof item !== 'string'))) throw new Error('target must be an object name or a non-empty array of names.');
+                for (const key of ['frame_start', 'frame_end']) optionalInteger(args, key, -1_000_000, 1_000_000);
+                optionalInteger(args, 'count', 2, 60);
+                optionalInteger(args, 'step', 1, 1_000_000);
+                for (const key of ['frames', 'key_frames']) {
+                    const value = args[key];
+                    if (value !== undefined && (!Array.isArray(value) || value.some(item => typeof item !== 'number' || !Number.isInteger(item)))) throw new Error(`${key} must be an array of integers.`);
+                }
+                for (const key of ['modes', 'views']) {
+                    const value = args[key];
+                    const allowed = key === 'modes' ? ['onion', 'trails', 'sheet'] : ['front', 'right', 'left', 'back', 'top'];
+                    if (value === undefined) continue;
+                    if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string' || !allowed.includes(item))) throw new Error(`${key} must be a non-empty array of: ${allowed.join(', ')}.`);
+                }
+                stringList(args, 'bones');
+                if (args.trails !== undefined && !Array.isArray(args.trails)) throw new Error('trails must be an array of [object, point] or [armature, bone] entries.');
+                optionalInteger(args, 'size', 128, 2048);
+                for (const key of ['ghost_alpha', 'key_alpha']) {
+                    const value = optionalNumber(args, key);
+                    if (value !== undefined && (value < 0 || value > 1)) throw new Error(`${key} must be from 0 to 1.`);
+                }
+                enumValue(args, 'forward', ['-Y', '+Y', '-X', '+X']);
+                const plant = optionalNumber(args, 'plant_height');
+                if (plant !== undefined && plant < 0) throw new Error('plant_height must be at least 0.');
+                optionalNumber(args, 'ground_speed');
+                const out = optionalString(args, 'out');
+                if (out !== undefined && !isAbsolute(out)) throw new Error('out must be an absolute .png path, or omit it to write next to the .blend.');
+                const params = pick(args, ['target', 'frame_start', 'frame_end', 'count', 'step', 'frames', 'key_frames', 'modes', 'views', 'bones', 'trails', 'size', 'ghost_alpha', 'key_alpha', 'forward', 'plant_height', 'ground_speed', 'out']);
+                return runLibraryScript(args, 'onion_skin', params);
             },
         },
         {
@@ -802,28 +1528,11 @@ const pack: ToolpackDefinition = {
             inputSchema: {
                 type: 'object', properties: {
                     instance: instanceSchema,
-                    views: { type: 'array', items: { type: 'string', enum: ['current', 'camera', 'front', 'back', 'right', 'left', 'top', 'bottom', 'iso'] }, minItems: 1, maxItems: 4 },
-                    target: targetSchema,
-                    shading: { type: 'string', enum: ['solid', 'wireframe', 'material', 'rendered'] },
-                    overlays: { type: 'boolean', default: false },
-                    size: { type: 'integer', minimum: 64, maximum: 1024, description: 'Longest edge of each view in pixels. Default 768 for one view, 512 per tile otherwise (at most 768 per tile).' },
-                    padding: { type: 'number', minimum: 1, maximum: 10, default: 1.1, description: 'Framing margin for preset views (1 = tight).' },
+                    ...captureFields,
                 },
             },
             async run(args) {
-                const views = stringList(args, 'views');
-                if (views && (views.length < 1 || views.length > 4)) throw new Error('views must contain 1 to 4 entries.');
-                if (args.size !== undefined) integer(args, 'size', 512, 64, 1024);
-                if (args.padding !== undefined && (typeof args.padding !== 'number' || args.padding < 1 || args.padding > 10)) throw new Error('padding must be a number from 1 to 10.');
-                optionalBoolean(args, 'overlays');
-                const sent = pick(args, ['shading', 'overlays', 'size', 'padding']);
-                const target = stringList(args, 'target');
-                const count = views?.length ?? (target ? 4 : 1);
-                // Tiled images stay near 1536 px wide; larger ones cost tokens without showing more.
-                if (count > 1 && typeof sent.size === 'number' && sent.size > 768) sent.size = 768;
-                if (views) sent.views = views;
-                if (target) sent.target = target;
-                return captureResult(await command(resolveSession(args), 'capture_view', sent, 55_000));
+                return captureResult(await command(resolveSession(args), 'capture_view', capturePayload(args), 55_000));
             },
         },
         {
@@ -1010,7 +1719,7 @@ const pack: ToolpackDefinition = {
         },
         {
             name: 'export_animation',
-            description: 'Convert armature animations to a unify-animation JSON file for roblox_import_animation (Open Cloud needs KeyframeSequences, not FBX). With fbx, the FBX is read by a separate headless Blender (open scene untouched; long runs continue as a blender_job_status job); otherwise the session\'s armature is used. Samples every frame (or every step frames) with constraints applied. Without actions, an FBX exports all takes and a session armature its current action. Output goes next to the FBX or to "exports" next to the .blend.',
+            description: 'Convert armature animations to a unify-animation JSON file for roblox_import_animation (Open Cloud needs KeyframeSequences, not FBX). With fbx, the FBX is read by a separate headless Blender (open scene untouched; long runs continue as a blender_job_status job); otherwise the session\'s armature is used. keys "sampled" (default) bakes every frame (or every step frames) with constraints applied; keys "authored" keeps only the action\'s authored keyframe frames and adds per-bone keyed/easing plus timeline and pose markers (format version 2) for faithful Blender curves in Roblox. loop and priority are written as v2 fields. Without actions, an FBX exports all takes and a session armature its current action. Output goes next to the FBX or to "exports" next to the .blend.',
             inputSchema: {
                 type: 'object', additionalProperties: false, properties: {
                     instance: instanceSchema,
@@ -1019,8 +1728,11 @@ const pack: ToolpackDefinition = {
                     actions: { type: 'array', items: { type: 'string' }, description: 'Action names to export (FBX takes may appear as "Armature|Take").' },
                     frameStart: { type: 'integer', description: 'First frame (inclusive); defaults to the action\'s range.' },
                     frameEnd: { type: 'integer', description: 'Last frame (inclusive); defaults to the action\'s range.' },
-                    step: { type: 'integer', minimum: 1, maximum: 60, default: 1 },
+                    step: { type: 'integer', minimum: 1, maximum: 60, default: 1, description: 'Sampled mode only: export every step frames.' },
                     fps: { type: 'number', exclusiveMinimum: 0, description: 'Overrides the scene frame rate.' },
+                    keys: { type: 'string', enum: ['authored', 'sampled'], default: 'sampled', description: '"sampled" bakes every frame (old behaviour). "authored" uses the union of the action\'s keyframe frames and writes keyed/easing and markers (format version 2).' },
+                    loop: { type: 'boolean', description: 'Write a loop flag into the animation (format version 2).' },
+                    priority: { type: 'string', enum: ['Core', 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4'], description: 'Write a Roblox AnimationPriority name into the animation (format version 2).' },
                     path: { type: 'string', description: 'Output .json file or folder.' },
                     name: { type: 'string', description: 'File name without extension. Defaults to the FBX, armature or .blend name.' },
                     overwrite: { type: 'boolean', default: false },
@@ -1035,6 +1747,9 @@ const pack: ToolpackDefinition = {
                 const fps = args.fps;
                 if (fps !== undefined && (typeof fps !== 'number' || !(fps > 0))) throw new Error('fps must be a positive number.');
                 for (const key of ['frameStart', 'frameEnd']) if (args[key] !== undefined) integer(args, key, 0, -1_000_000, 1_000_000);
+                const keys = enumValue(args, 'keys', ['authored', 'sampled'], 'sampled');
+                const priority = enumValue(args, 'priority', ['Core', 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4']);
+                const loop = optionalBoolean(args, 'loop');
 
                 let session: Session | undefined;
                 let baseDir: string;
@@ -1057,7 +1772,7 @@ const pack: ToolpackDefinition = {
                 if (existsSync(out) && !optionalBoolean(args, 'overwrite')) throw new Error(`${out} already exists. Pass overwrite: true to replace it, or choose another name.`);
                 await mkdir(dirname(out), { recursive: true });
 
-                const params = { armature: optionalString(args, 'armature') ?? null, actions: actions ?? null, frame_start: args.frameStart ?? null, frame_end: args.frameEnd ?? null, step, fps: fps ?? null, out, fbx: fbx ?? null };
+                const params = { armature: optionalString(args, 'armature') ?? null, actions: actions ?? null, frame_start: args.frameStart ?? null, frame_end: args.frameEnd ?? null, step, fps: fps ?? null, out, fbx: fbx ?? null, keys: keys ?? null, loop: loop ?? null, priority: priority ?? null };
                 const report = (output: string): string => {
                     const line = output.split(/\r?\n/).find(item => item.startsWith('UNIFY_ANIM_RESULT '));
                     if (!line) throw new Error(`Blender did not report a result.\n${output.slice(-2000)}`);
@@ -1102,25 +1817,128 @@ const pack: ToolpackDefinition = {
             },
         },
         {
+            name: 'job_run',
+            description: 'Run a library script by name or raw Python in a separate headless Blender, in the background, on a saved copy of the open .blend (or on blend). Use it for work that would outlive the 55 s execute limit: large builds, bakes, batch exports and renders. The open session is untouched (unsaved changes are not included). Every IMAGE: line in the result is returned as an image when the job finishes. Returns the result or a job id for blender_job_status.',
+            inputSchema: {
+                type: 'object', properties: {
+                    instance: instanceSchema,
+                    name: { type: 'string', description: 'Library script to run (see blender_script); mutually exclusive with code.' },
+                    params: { type: 'object', description: 'Keyword arguments for the script\'s build().' },
+                    code: { type: 'string', description: 'Raw Python to run instead of a script. print() output and the value of a trailing expression are returned.' },
+                    blend: { type: 'string', description: 'Absolute .blend file to open instead of a copy of the session file.' },
+                    project: { type: 'string', description: 'Absolute project folder for script lookup; defaults to the open .blend\'s project.' },
+                    blenderPath: { type: 'string', description: 'Blender executable (blender or blender.exe).' },
+                },
+            },
+            async run(args, ctx) {
+                const name = optionalString(args, 'name');
+                const code = optionalString(args, 'code');
+                if ((name === undefined) === (code === undefined)) throw new Error('Pass exactly one of name (a library script) or code (Python source).');
+                if (name !== undefined && !SCRIPT_NAME.test(name)) throw new Error('name must use lowercase letters, digits and underscores (max 64 characters).');
+                if (code !== undefined && Buffer.byteLength(code, 'utf8') > 200_000) throw new Error('code must be at most 200000 bytes.');
+                if (args.params !== undefined && !isRecord(args.params)) throw new Error('params must be an object of build() keyword arguments.');
+                const session = resolveSession(args);
+                const project = scriptProjectRoot(args, session);
+                const roots = scriptRoots(project);
+
+                let foundRoot: ScriptRoot | undefined;
+                let scriptPath: string | undefined;
+                if (name !== undefined) {
+                    const found = await findScript(roots, name);
+                    if (!found) throw new Error(`No script named "${name}". Call blender_script with action "list" to see the library.`);
+                    foundRoot = found.root;
+                    scriptPath = found.path;
+                }
+
+                let blend: string;
+                let temporaryBlend: string | undefined;
+                if (args.blend !== undefined) {
+                    blend = requiredString(args, 'blend');
+                    if (!isAbsolute(blend) || !existsSync(blend)) throw new Error(`blend must be an absolute path to an existing .blend file (${blend}).`);
+                } else {
+                    if (!session.file) throw new Error('This Blender file has never been saved, so there is nothing to open headlessly. Save it first (blender_save), or pass blend.');
+                    await mkdir(ctx.dataDir, { recursive: true });
+                    const tag = randomBytes(4).toString('hex');
+                    temporaryBlend = join(ctx.dataDir, `job_${tag}_${basename(session.file)}`);
+                    await copyFile(session.file, temporaryBlend);
+                    blend = temporaryBlend;
+                }
+
+                const explicit = optionalString(args, 'blenderPath');
+                const blender = explicit !== undefined ? blenderExecutable(explicit) : (await blenderCandidates())[0];
+                if (!blender) throw new Error('No Blender executable found. Pass blenderPath or set UNIFY_BLENDER_PATH.');
+
+                await mkdir(ctx.dataDir, { recursive: true });
+                const tag = randomBytes(4).toString('hex');
+                const scriptFile = join(ctx.dataDir, `job_${tag}.py`);
+                const paramsFile = join(ctx.dataDir, `job_${tag}.json`);
+                const jobArgs = { blend, script: scriptPath ?? null, roots: roots.map(root => root.dir), params: args.params ?? {}, code: code ?? null };
+                await writeFile(scriptFile, JOB_SOURCE, 'utf8');
+                await writeFile(paramsFile, JSON.stringify(jobArgs), 'utf8');
+                const unsaved = temporaryBlend !== undefined && session.dirty ? 'The session had unsaved changes; the job used the last saved version of the file.' : '';
+                const cancelState = { cancelled: false };
+                let child: ChildProcess | undefined;
+                const job = startJob(`Headless Blender: ${name !== undefined ? `script "${name}"` : 'code'} on ${basename(blend)}`, async () => {
+                    try {
+                        const result = await run(blender, ['--background', '--factory-startup', '--python', scriptFile, '--', paramsFile], HEADLESS_TIMEOUT_MS, process => { child = process; });
+                        if (cancelState.cancelled) throw new Error('cancelled');
+                        const failure = result.stdout.split(/\r?\n/).find(line => line.startsWith('UNIFY_JOB_ERROR '));
+                        if (failure) throw new Error(failure.slice('UNIFY_JOB_ERROR '.length));
+                        const line = result.stdout.split(/\r?\n/).find(item => item.startsWith('UNIFY_JOB_RESULT '));
+                        if (!line) throw new Error(`Blender (${blender}) did not finish the headless run (exit ${result.code}).\n${(result.stderr || result.stdout).slice(-3000)}`);
+                        const data = JSON.parse(line.slice('UNIFY_JOB_RESULT '.length)) as { text?: unknown };
+                        const text = typeof data.text === 'string' ? data.text : '';
+                        const { blocks, notes } = await imageBlocks(imagePaths(text));
+                        if (foundRoot && name !== undefined) await recordScriptRun(foundRoot, name, session);
+                        const header = `Headless Blender finished ${name !== undefined ? `script "${name}"` : 'the code'} on ${blend}.`;
+                        const body = [header, text, ...notes, unsaved].filter(Boolean).join('\n\n');
+                        return { content: [{ type: 'text', text: body }, ...blocks] };
+                    } finally {
+                        await rm(scriptFile, { force: true }).catch(() => undefined);
+                        await rm(paramsFile, { force: true }).catch(() => undefined);
+                        if (temporaryBlend) await rm(temporaryBlend, { force: true }).catch(() => undefined);
+                    }
+                });
+                job.cancel = () => {
+                    cancelState.cancelled = true;
+                    child?.kill();
+                };
+                return awaitJob(job, JOB_WAIT_MS);
+            },
+        },
+        {
             name: 'job_status',
-            description: 'Wait for or check a background job started by blender_export_animation (fbx mode) or blender_install_addon. Without jobId, lists recent jobs.',
+            description: 'Wait for or check a background job started by blender_job_run, blender_export_animation (fbx mode) or blender_install_addon. Without jobId, lists recent jobs. Pass cancel: true to kill a blender_job_run headless process; that job is marked failed "cancelled".',
             inputSchema: {
                 type: 'object', properties: {
                     jobId: { type: 'string' },
                     waitSeconds: { type: 'integer', minimum: 0, maximum: 50, default: 40, description: 'How long to wait for the job to finish before returning.' },
+                    cancel: { type: 'boolean', default: false, description: 'Kill the job\'s headless Blender process and mark the job failed "cancelled" (blender_job_run only).' },
                 },
             },
             async run(args) {
                 const id = optionalString(args, 'jobId');
                 const wait = integer(args, 'waitSeconds', 40, 0, 50) * 1000;
+                const cancel = optionalBoolean(args, 'cancel') ?? false;
                 if (id === undefined) {
+                    if (cancel) throw new Error('Pass jobId with cancel: true.');
                     const jobs = [...state.jobs.values()];
                     if (!jobs.length) return 'No background jobs.';
                     return jobs.map(job => `${job.id}: ${job.label} | ${job.finishedAt ? (job.error !== undefined ? 'failed' : 'done') : `running ${Math.round((Date.now() - job.startedAt) / 1000)}s`}`).join('\n');
                 }
                 const job = state.jobs.get(id);
                 if (!job) throw new Error(`No job ${id}. Jobs are forgotten 30 minutes after finishing or when the toolpack restarts; call without jobId to list them.`);
-                return awaitJob(job, wait);
+                if (!cancel) return awaitJob(job, wait);
+                if (job.finishedAt) return `Job ${id} already finished (${job.error !== undefined ? 'failed' : 'done'}); nothing to cancel.`;
+                if (!job.cancel) throw new Error(`Job ${id} (${job.label}) cannot be cancelled. Only blender_job_run jobs can.`);
+                job.cancel();
+                job.cancelled = true;
+                await Promise.race([job.done, new Promise<void>(resolve => setTimeout(resolve, 10_000))]);
+                if (job.finishedAt) {
+                    job.error = 'cancelled';
+                    return `Cancelled job ${id} (${job.label}); the headless Blender process was killed and the job is marked failed "cancelled".`;
+                }
+                return `Cancel requested for job ${id}; the process was killed and the job should settle shortly. Check blender_job_status with jobId "${id}".`;
             },
         },
         {
@@ -1205,13 +2023,95 @@ sys.stdout.flush()
 
 /** Samples armature actions into unify-animation JSON. Runs inside a session (via execute) or headless (with ANIM_HEADLESS). */
 const ANIM_SOURCE = String.raw`import json as _unify_json
+import re as _unify_re
 import bpy as _unify_bpy
 from mathutils import Matrix as _UnifyMatrix
 
+_UNIFY_PRIORITIES = ("Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4")
+_UNIFY_EASING_STYLES = {
+    "BEZIER": "CubicV2", "QUAD": "CubicV2", "CUBIC": "CubicV2", "QUART": "CubicV2", "QUINT": "CubicV2",
+    "SINE": "CubicV2", "EXPO": "CubicV2", "CIRC": "CubicV2", "BACK": "CubicV2",
+    "ELASTIC": "Elastic", "BOUNCE": "Bounce",
+}
+_UNIFY_EASING_DIRECTIONS = {"EASE_IN": "In", "EASE_OUT": "Out", "EASE_IN_OUT": "InOut"}
+_UNIFY_BONE_PATH = _unify_re.compile(r'^pose\.bones\[(?:"([^"]+)"|\'([^\']+)\')\]\.(.+)$')
 
-def _unify_anim_export(armature=None, actions=None, frame_start=None, frame_end=None, step=1, fps=None, out=None, fbx=None):
+
+def _unify_anim_fcurves(action, slot=None):
+    """F-curves of an action through the legacy accessor or the slotted (layered) API."""
+    try:
+        curves = getattr(action, "fcurves", None)
+    except Exception:
+        curves = None
+    if curves:
+        return list(curves)
+    result = []
+    for layer in getattr(action, "layers", None) or []:
+        for strip in getattr(layer, "strips", None) or []:
+            for bag in getattr(strip, "channelbags", None) or []:
+                bag_slot = getattr(bag, "slot", None)
+                if slot is not None and bag_slot is not None and bag_slot != slot:
+                    continue
+                result.extend(getattr(bag, "fcurves", None) or [])
+    return result
+
+
+def _unify_bone_of_path(path):
+    match = _UNIFY_BONE_PATH.match(path or "")
+    if match is None:
+        return None, None
+    return (match.group(1) if match.group(1) is not None else match.group(2)), match.group(3)
+
+
+def _unify_key_at(curve, frame):
+    """The keyframe_point of curve at frame (authored frames are rounded to integers)."""
+    best = None
+    for point in getattr(curve, "keyframe_points", None) or []:
+        distance = abs(point.co.x - frame)
+        if distance <= 0.5001 and (best is None or distance < abs(best.co.x - frame)):
+            best = point
+    return best
+
+
+def _unify_easing(interpolation, easing):
+    """Blender interpolation/easing to a Roblox easing name (C1 map)."""
+    interpolation = (interpolation or "BEZIER").upper()
+    if interpolation == "CONSTANT":
+        return "Constant"
+    if interpolation == "LINEAR":
+        return "Linear"
+    style = _UNIFY_EASING_STYLES.get(interpolation)
+    if style is None:
+        return "Linear"
+    if interpolation == "BEZIER":
+        return "CubicV2/InOut"
+    easing = (easing or "AUTO").upper()
+    if easing == "AUTO":
+        # Blender's AUTO eases in for transitional curves (QUAD..CIRC) and out for dynamic ones (BACK, ELASTIC, BOUNCE).
+        easing = "EASE_OUT" if interpolation in ("BACK", "ELASTIC", "BOUNCE") else "EASE_IN"
+    direction = _UNIFY_EASING_DIRECTIONS.get(easing, "InOut")
+    return style + "/" + direction
+
+
+def _unify_easing_at(curves, frame):
+    """Easing of the first rotation key at frame, falling back to location curves."""
+    for kind in ("rotation_quaternion", "rotation_euler", "rotation_axis_angle", "location"):
+        for _, path, curve in curves:
+            if path == kind or path.endswith("." + kind) or path.endswith('["' + kind + '"]'):
+                point = _unify_key_at(curve, frame)
+                if point is not None:
+                    return _unify_easing(getattr(point, "interpolation", None), getattr(point, "easing", None))
+    return "Linear"
+
+
+def _unify_anim_export(armature=None, actions=None, frame_start=None, frame_end=None, step=1, fps=None, out=None, fbx=None, keys=None, loop=None, priority=None):
     bpy = _unify_bpy
     scene = bpy.context.scene
+    if keys is not None and keys not in ("authored", "sampled"):
+        raise ValueError("keys must be 'authored' or 'sampled'.")
+    if priority is not None and priority not in _UNIFY_PRIORITIES:
+        raise ValueError("priority must be one of: %s." % ", ".join(_UNIFY_PRIORITIES))
+    authored = keys == "authored"
     if armature:
         arm = bpy.data.objects.get(armature)
         if arm is None or arm.type != "ARMATURE":
@@ -1264,9 +2164,27 @@ def _unify_anim_export(armature=None, actions=None, frame_start=None, frame_end=
             end = frame_end if frame_end is not None else int(round(action.frame_range[1]))
             if end < start:
                 raise ValueError("frame range %d-%d is empty." % (start, end))
-            frames = list(range(start, end + 1, step))
-            if frames[-1] != end:
-                frames.append(end)
+            action_curves = []
+            for curve in _unify_anim_fcurves(action, getattr(anim, "action_slot", None)):
+                bone_name, path = _unify_bone_of_path(curve.data_path)
+                if bone_name is not None:
+                    action_curves.append((bone_name, path, curve))
+            by_bone = {}
+            for bone_name, path, curve in action_curves:
+                by_bone.setdefault(bone_name, []).append((bone_name, path, curve))
+            keyed_frames = set()
+            if authored:
+                for _, _, curve in action_curves:
+                    for point in curve.keyframe_points:
+                        frame = int(round(point.co.x))
+                        if start <= frame <= end:
+                            keyed_frames.add(frame)
+            if authored and keyed_frames:
+                frames = sorted(keyed_frames)
+            else:
+                frames = list(range(start, end + 1, step))
+                if frames[-1] != end:
+                    frames.append(end)
             tracks = {bone.name: [] for bone in arm.data.bones}
             for frame in frames:
                 scene.frame_set(frame)
@@ -1282,7 +2200,34 @@ def _unify_anim_export(armature=None, actions=None, frame_start=None, frame_end=
                     q = delta.to_3x3().normalized().to_quaternion()
                     tracks[bone.name].extend(round(v, 6) for v in (t.x, t.y, t.z, q.x, q.y, q.z, q.w))
             name = action.name.split("|")[-1]
-            animations.append({"name": name, "action": action.name, "fps": rate, "frameStart": start, "frameEnd": end, "times": [round((frame - start) / rate, 5) for frame in frames], "tracks": tracks})
+            animation = {"name": name, "action": action.name, "fps": rate, "frameStart": start, "frameEnd": end, "times": [round((frame - start) / rate, 5) for frame in frames], "tracks": tracks}
+            if authored:
+                keyed, easing = {}, {}
+                for bone in arm.data.bones:
+                    curves = by_bone.get(bone.name, [])
+                    flags, row = [], []
+                    for frame in frames:
+                        has_key = any(_unify_key_at(curve, frame) is not None for _, _, curve in curves)
+                        flags.append(has_key)
+                        row.append(_unify_easing_at(curves, frame) if has_key else "Linear")
+                    keyed[bone.name] = flags
+                    easing[bone.name] = row
+                markers = []
+                for marker in list(scene.timeline_markers) + list(getattr(action, "pose_markers", None) or []):
+                    frame = marker.frame
+                    if start <= frame <= end:
+                        markers.append({"name": marker.name, "time": round((frame - start) / rate, 5), "value": ""})
+                markers.sort(key=lambda item: (item["time"], item["name"]))
+                animation["keys"] = "authored"
+                animation["keyed"] = keyed
+                animation["easing"] = easing
+                if markers:
+                    animation["markers"] = markers
+            if loop is not None:
+                animation["loop"] = bool(loop)
+            if priority is not None:
+                animation["priority"] = priority
+            animations.append(animation)
             summary.append({"name": name, "keys": len(frames), "seconds": (end - start) / rate, "fps": rate})
     finally:
         anim.action = old_action
@@ -1293,7 +2238,8 @@ def _unify_anim_export(armature=None, actions=None, frame_start=None, frame_end=
                 pass
         scene.frame_set(old_frame)
 
-    data = {"format": "unify-animation", "version": 1, "source": fbx or bpy.data.filepath, "armature": arm.name, "bones": bones, "animations": animations}
+    v2 = any("keys" in item or "loop" in item or "priority" in item for item in animations)
+    data = {"format": "unify-animation", "version": 2 if v2 else 1, "source": fbx or bpy.data.filepath, "armature": arm.name, "bones": bones, "animations": animations}
     with open(out, "w", encoding="utf-8") as handle:
         _unify_json.dump(data, handle, separators=(",", ":"))
     print("UNIFY_ANIM_RESULT " + _unify_json.dumps({"armature": arm.name, "bones": len(bones), "animations": summary}))
@@ -1313,6 +2259,126 @@ except Exception as _error:
 _unify_sys.stdout.flush()
 `;
 
+/** Runs a library script or raw code in a headless Blender opened on a job blend file. Prints UNIFY_JOB_RESULT / UNIFY_JOB_ERROR. */
+const JOB_SOURCE = String.raw`import ast
+import bpy
+import importlib.util
+import json
+import linecache
+import os
+import sys
+import traceback
+
+
+def _line_context(filename, lineno, context=3):
+    try:
+        lines = linecache.getlines(filename)
+    except Exception:
+        lines = []
+    if not lines or lineno < 1:
+        return ""
+    start = max(1, lineno - context)
+    end = min(len(lines), lineno + context)
+    width = len(str(end))
+    rows = []
+    for number in range(start, end + 1):
+        marker = ">" if number == lineno else " "
+        rows.append("%s %*d | %s" % (marker, width, number, lines[number - 1].rstrip("\n")))
+    return "\n".join(rows)
+
+
+def _last_frame(tb):
+    frame = tb
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    return frame.tb_frame if frame is not None else None
+
+
+def _load(path, roots, cache):
+    name = os.path.splitext(os.path.basename(path))[0]
+    if name in cache:
+        return cache[name]
+    spec = importlib.util.spec_from_file_location("unify_script_" + name, path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Could not load script %s." % path)
+    module = importlib.util.module_from_spec(spec)
+    module.__dict__["load_script"] = lambda other: _load_named(other, roots, cache)
+    spec.loader.exec_module(module)
+    cache[name] = module
+    return module
+
+
+def _load_named(name, roots, cache):
+    for root in roots:
+        path = os.path.join(root, name + ".py")
+        if os.path.isfile(path):
+            return _load(path, roots, cache)
+    raise NameError("No script named %r." % name)
+
+
+class _Capture:
+    def __init__(self):
+        self.parts = []
+
+    def write(self, text):
+        self.parts.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def getvalue(self):
+        return "".join(self.parts)
+
+
+def _run(job):
+    blend = job.get("blend")
+    if blend:
+        bpy.ops.wm.open_mainfile(filepath=blend)
+    if job.get("script"):
+        module = _load(job["script"], job.get("roots") or [], {})
+        build = getattr(module, "build", None)
+        if not callable(build):
+            raise ValueError("%s has no build(**params) function." % job["script"])
+        value = build(**(job.get("params") or {}))
+        return value if isinstance(value, str) else repr(value)
+    code = job.get("code") or ""
+    filename = "<unify-job>"
+    linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
+    namespace = {"__name__": "__unify_job__", "bpy": bpy}
+    tree = ast.parse(code, filename, "exec")
+    tail = None
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        tail = ast.Expression(tree.body.pop().value)
+    capture = _Capture()
+    old = sys.stdout
+    sys.stdout = capture
+    try:
+        exec(compile(tree, filename, "exec"), namespace)
+        value = eval(compile(tail, filename, "eval"), namespace) if tail is not None else None
+    finally:
+        sys.stdout = old
+    lines = [capture.getvalue().rstrip()]
+    if value is not None:
+        lines.append("Value: " + repr(value))
+    return "\n".join(line for line in lines if line)
+
+
+try:
+    _result = _run(json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8")))
+    print("UNIFY_JOB_RESULT " + json.dumps({"text": _result}))
+except BaseException:
+    _kind, _error, _tb = sys.exc_info()
+    _text = "".join(traceback.format_exception(_kind, _error, _tb))
+    _frame = _last_frame(_tb)
+    if _frame is not None:
+        _context = _line_context(_frame.f_code.co_filename, _frame.f_lineno)
+        if _context:
+            _text += "\n" + _context
+    print("UNIFY_JOB_ERROR " + json.dumps(_text))
+sys.stdout.flush()
+`;
+
 const ADDON_SOURCE = String.raw`bl_info = {
     "name": "Unify Bridge",
     "author": "Unify",
@@ -1327,6 +2393,7 @@ import ast
 import base64
 import contextlib
 import fnmatch
+import importlib.util
 import io
 import json
 import linecache
@@ -1347,7 +2414,7 @@ import bpy
 import mathutils
 from mathutils import Matrix, Vector
 
-ADDON_VERSION = 4
+ADDON_VERSION = 5
 DISCOVERY_DIR = os.path.join(os.path.expanduser("~"), ".unify", "blender-bridge")
 SESSION = uuid.uuid4().hex[:8]
 MAX_TEXT = 50000
@@ -1371,6 +2438,43 @@ _status = {"busy": "", "last": ""}
 _streams = {}
 # Epoch milliseconds after which the running command should stop starting new work (0 = none).
 _deadline = [0]
+
+# Named execute namespaces: globals kept between calls until a file load, reset or 30 idle minutes.
+_namespaces = {}
+_namespace_touched = {}
+NAMESPACE_IDLE = 30 * 60.0
+
+
+def _base_namespace():
+    return {"__name__": "__unify__", "bpy": bpy, "bmesh": bmesh, "mathutils": mathutils, "Vector": Vector, "Matrix": Matrix, "C": bpy.context, "D": bpy.data}
+
+
+def _expire_namespaces():
+    now = time.monotonic()
+    for name in [item for item, touched in _namespace_touched.items() if now - touched > NAMESPACE_IDLE]:
+        _namespaces.pop(name, None)
+        _namespace_touched.pop(name, None)
+
+
+def _namespace(name, reset):
+    _expire_namespaces()
+    if reset:
+        if name is None:
+            _namespaces.clear()
+            _namespace_touched.clear()
+        else:
+            _namespaces.pop(name, None)
+            _namespace_touched.pop(name, None)
+    if name is None:
+        return _base_namespace()
+    namespace = _namespaces.get(name)
+    if namespace is None:
+        namespace = _base_namespace()
+        _namespaces[name] = namespace
+    # A file may have been loaded since the last call; keep the preloaded names current.
+    namespace.update(_base_namespace())
+    _namespace_touched[name] = time.monotonic()
+    return namespace
 
 
 # ---------------------------------------------------------------- console capture
@@ -1562,6 +2666,13 @@ def _tick():
 def _file_changed(*_args):
     _refresh_meta(force=True)
     _outbox.put((None, None))
+
+
+@bpy.app.handlers.persistent
+def _file_loaded(*_args):
+    # Objects and modules from the previous file are stale or refer to removed data.
+    _namespaces.clear()
+    _namespace_touched.clear()
 
 
 def _find_view3d():
@@ -1769,23 +2880,67 @@ def _fmt(value):
 
 # ---------------------------------------------------------------- ops
 
+def _last_frame(tb):
+    frame = tb
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    return frame.tb_frame if frame is not None else None
+
+
+def _line_context(filename, lineno, context=3):
+    """Numbered source lines around a failing line, with the failing line marked."""
+    try:
+        lines = linecache.getlines(filename)
+    except Exception:
+        lines = []
+    if not lines or not lineno or lineno < 1:
+        return ""
+    start = max(1, lineno - context)
+    end = min(len(lines), lineno + context)
+    width = len(str(end))
+    rows = []
+    for number in range(start, end + 1):
+        marker = ">" if number == lineno else " "
+        rows.append("%s %*d | %s" % (marker, width, number, lines[number - 1].rstrip("\n")))
+    return "\n".join(rows)
+
+
+def _context_suffix(filename, lineno):
+    block = _line_context(filename, lineno)
+    return ("\n" + block) if block else ""
+
+
+def _capture_after(args):
+    """Draws an optional execute/script capture; returns (data, error text)."""
+    if not args.get("capture"):
+        return None, None
+    try:
+        return op_capture_view(args["capture"]), None
+    except Exception as error:
+        return None, "%s: %s" % (type(error).__name__, error)
+
+
 def op_execute(args):
     code = args.get("code")
     if not isinstance(code, str) or not code.strip():
         raise ValueError("code must be a non-empty string.")
+    name = args.get("namespace")
+    if name is not None and (not isinstance(name, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", name)):
+        raise ValueError("namespace must be 1-64 characters: letters, digits, underscore, dot or dash, starting with a letter or underscore.")
+    namespace = _namespace(name, bool(args.get("reset")))
     filename = "<unify>"
     linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
-    namespace = {"__name__": "__unify__", "bpy": bpy, "bmesh": bmesh, "mathutils": mathutils, "Vector": Vector, "Matrix": Matrix, "C": bpy.context, "D": bpy.data}
     try:
         tree = ast.parse(code, filename, "exec")
-    except SyntaxError:
-        return {"output": "", "value": None, "error": traceback.format_exc(limit=0)}
+    except SyntaxError as error:
+        return {"output": "", "value": None, "error": traceback.format_exc(limit=0) + _context_suffix(filename, error.lineno)}
     tail = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         tail = ast.Expression(tree.body.pop().value)
     output = io.StringIO()
     value = None
     error = None
+    failing_line = None
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         try:
             exec(compile(tree, filename, "exec"), namespace)
@@ -1793,14 +2948,139 @@ def op_execute(args):
                 value = eval(compile(tail, filename, "eval"), namespace)
         except BaseException:
             kind, exc, tb = sys.exc_info()
+            frame = _last_frame(tb)
+            if frame is not None and frame.f_code.co_filename == filename:
+                failing_line = frame.f_lineno
             error = "".join(traceback.format_exception(kind, exc, tb.tb_next if tb else None))
     _undo("Unify: execute")
+    if error and failing_line:
+        error = _clip_tail(error, 8000) + _context_suffix(filename, failing_line)
     # Keep the total well under Unify's 60,000-character tool output limit so tracebacks survive.
-    return {
+    data = {
         "output": _clip(output.getvalue().rstrip(), 25000),
         "value": None if value is None else _clip(repr(value), 8000),
-        "error": _clip_tail(error, 8000) if error else None,
+        "error": error if error else None,
     }
+    capture, capture_error = _capture_after(args)
+    if capture is not None:
+        data["capture"] = capture
+    if capture_error:
+        data["capture_error"] = capture_error
+    return data
+
+
+# ---------------------------------------------------------------- script library
+
+def _validate_params(schema, params, where="params"):
+    """Small JSON Schema check for build() params: type, required, enum, min/max."""
+    if schema is None:
+        return
+    if not isinstance(schema, dict):
+        raise ValueError("%s: SCHEMA must be a dict." % where)
+    if schema.get("type") not in (None, "object"):
+        raise ValueError("%s: SCHEMA type must be object." % where)
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        raise ValueError("%s: SCHEMA properties and required are malformed." % where)
+    required = list(required) + [key for key, spec in properties.items() if isinstance(spec, dict) and spec.get("required") is True]
+    missing = [key for key in required if key not in params]
+    if missing:
+        raise ValueError("%s is missing required parameter%s: %s." % (where, "" if len(missing) == 1 else "s", ", ".join(missing)))
+    if schema.get("additionalProperties") is False:
+        unknown = [key for key in params if key not in properties]
+        if unknown:
+            raise ValueError("%s does not accept %s. Known parameters: %s." % (where, ", ".join(unknown), ", ".join(properties) or "none"))
+    for key, value in params.items():
+        spec = properties.get(key)
+        if isinstance(spec, dict):
+            _validate_value("%s.%s" % (where, key), value, spec)
+
+
+def _validate_value(where, value, spec):
+    kinds = spec.get("type")
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    checks = {
+        "string": lambda item: isinstance(item, str),
+        "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
+        "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
+        "boolean": lambda item: isinstance(item, bool),
+        "array": lambda item: isinstance(item, list),
+        "object": lambda item: isinstance(item, dict),
+    }
+    if kinds:
+        allowed = [kind for kind in kinds if kind in checks]
+        if allowed and not any(checks[kind](value) for kind in allowed):
+            raise ValueError("%s must be %s, not %s." % (where, " or ".join(allowed), type(value).__name__))
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError("%s must be one of: %s." % (where, ", ".join(repr(item) for item in spec["enum"])))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        low = spec["minimum"] if "minimum" in spec else spec.get("min")
+        high = spec["maximum"] if "maximum" in spec else spec.get("max")
+        if isinstance(low, (int, float)) and value < low:
+            raise ValueError("%s must be at least %s." % (where, low))
+        if isinstance(high, (int, float)) and value > high:
+            raise ValueError("%s must be at most %s." % (where, high))
+    if isinstance(value, list) and isinstance(spec.get("items"), dict):
+        for index, item in enumerate(value):
+            _validate_value("%s[%d]" % (where, index), item, spec["items"])
+
+
+def _load_script(path, roots, cache):
+    name = os.path.splitext(os.path.basename(path))[0]
+    if name in cache:
+        return cache[name]
+    spec = importlib.util.spec_from_file_location("unify_script_" + name, path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Could not load script %s." % path)
+    module = importlib.util.module_from_spec(spec)
+    module.__dict__["load_script"] = lambda other: _load_script_named(other, roots, cache)
+    spec.loader.exec_module(module)
+    cache[name] = module
+    return module
+
+
+def _load_script_named(name, roots, cache):
+    for root in roots:
+        candidate = os.path.join(root, name + ".py")
+        if os.path.isfile(candidate):
+            return _load_script(candidate, roots, cache)
+    raise NameError("No script named %r in %s." % (name, ", ".join(roots) or "the library roots"))
+
+
+def op_script_run(args):
+    path = args.get("path")
+    if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
+        raise ValueError("path must be an absolute path to an existing script.")
+    roots = [root for root in (args.get("roots") or []) if isinstance(root, str)]
+    params = args.get("params") or {}
+    if not isinstance(params, dict):
+        raise ValueError("params must be an object.")
+    name = os.path.splitext(os.path.basename(path))[0]
+    try:
+        module = _load_script(path, roots, {})
+        build = getattr(module, "build", None)
+        if not callable(build):
+            raise ValueError("%s has no build(**params) function." % os.path.basename(path))
+        _validate_params(getattr(module, "SCHEMA", None), params)
+        result = build(**params)
+    except BaseException:
+        kind, error, tb = sys.exc_info()
+        text = "".join(traceback.format_exception(kind, error, tb))
+        frame = _last_frame(tb)
+        if frame is not None:
+            text += _context_suffix(frame.f_code.co_filename, frame.f_lineno)
+        raise RuntimeError(text)
+    _undo("Unify: script " + name)
+    text = result if isinstance(result, str) else repr(result)
+    data = {"text": text}
+    capture, capture_error = _capture_after(args)
+    if capture is not None:
+        data["capture"] = capture
+    if capture_error:
+        data["capture_error"] = capture_error
+    return data
 
 
 def _object_label(obj, view_layer):
@@ -3007,6 +4287,7 @@ def op_render(args):
 
 _OPS = {
     "execute": op_execute,
+    "script_run": op_script_run,
     "tree": op_tree,
     "find": op_find,
     "properties": op_properties,
@@ -3081,6 +4362,8 @@ def _start():
     for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.load_post):
         if _file_changed not in handlers:
             handlers.append(_file_changed)
+    if _file_loaded not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_file_loaded)
     # Timers never fire in --background; serve_blocking drives _tick there instead.
     if not bpy.app.background and not bpy.app.timers.is_registered(_tick):
         bpy.app.timers.register(_tick, first_interval=0.1, persistent=True)
@@ -3096,6 +4379,8 @@ def _stop():
     for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.load_post):
         if _file_changed in handlers:
             handlers.remove(_file_changed)
+    if _file_loaded in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_file_loaded)
     with _lock:
         _pollers.clear()
     _connected.clear()
