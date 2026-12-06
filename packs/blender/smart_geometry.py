@@ -9,7 +9,7 @@ SCHEMA = {
     "required": ["name", "kind", "profiles"],
     "properties": {
         "name": {"type": "string"},
-        "kind": {"type": "string", "enum": ["revolve", "loft"]},
+        "kind": {"type": "string", "enum": ["revolve", "loft", "bezier_revolve"]},
         "profiles": {"type": "array"},
         "tolerance": {"type": "number", "minimum": 0.000001},
         "max_triangles": {"type": "integer", "minimum": 4, "maximum": 200000},
@@ -114,6 +114,58 @@ def loft(sections, max_triangles=20000, cap=True):
     return verts, faces
 
 
+
+def _distance_to_segment(p, a, b):
+    delta = (b[0]-a[0], b[1]-a[1])
+    length = math.hypot(*delta)
+    if not length:
+        return math.hypot(p[0]-a[0], p[1]-a[1])
+    unit = (delta[0]/length, delta[1]/length)
+    t = max(0.0, min(length, (p[0]-a[0])*unit[0]+(p[1]-a[1])*unit[1]))
+    return math.hypot(p[0]-a[0]-t*unit[0], p[1]-a[1]-t*unit[1])
+
+
+def _mid(a, b):
+    return tuple(x/2+y/2 for x,y in zip(a,b))
+
+
+def bezier_profile(segments, tolerance, max_points=4096):
+    """Adaptive de Casteljau subdivision of cubic [radius,z] profiles."""
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("Positive finite tolerance required")
+    if not isinstance(segments, (list, tuple)) or not segments or len(segments) >= max_points:
+        raise ValueError("Supply cubic segments within the point budget")
+    result = []
+    for segment in segments:
+        if len(segment) != 4:
+            raise ValueError("Each cubic needs four [radius,z] control points")
+        a,b,c,d = [point(p,2) for p in segment]
+        if any(p[0] < 0 for p in (a,b,c,d)) or not a[1] <= b[1] <= c[1] <= d[1] or a[1] == d[1]:
+            raise ValueError("Control heights must be monotone, with positive segment height and nonnegative radii")
+        if result and a != result[-1]:
+            raise ValueError("Consecutive cubic segments must share endpoints")
+        if not result:
+            result.append(a)
+        stack = [(a,b,c,d,0)]
+        while stack:
+            a,b,c,d,depth = stack.pop()
+            if max(_distance_to_segment(b,a,d),_distance_to_segment(c,a,d)) <= tolerance:
+                if d[1] <= result[-1][1]:
+                    raise ValueError("Profile resolution exceeds floating-point precision")
+                if len(result) >= max_points:
+                    raise ValueError("Curve point budget exceeded; increase tolerance")
+                result.append(d)
+                continue
+            if depth >= 24:
+                raise ValueError("Curve subdivision limit reached; increase tolerance")
+            ab,bc,cd = _mid(a,b),_mid(b,c),_mid(c,d)
+            abc,bcd = _mid(ab,bc),_mid(bc,cd)
+            m = _mid(abc,bcd)
+            stack.append((m,bcd,cd,d,depth+1))
+            stack.append((a,ab,abc,m,depth+1))
+    return result
+
+
 def build(**params):
     import bpy
     name = params["name"]
@@ -127,6 +179,10 @@ def build(**params):
     kind = params["kind"]
     if kind == "revolve":
         verts, faces = revolve(params["profiles"], params.get("tolerance", 0.002), budget, params.get("cap", True))
+    elif kind == "bezier_revolve":
+        tolerance = params.get("tolerance", 0.002)
+        profile = bezier_profile(params["profiles"], tolerance / 2, min(4096, budget // 3 + 1))
+        verts, faces = revolve(profile, tolerance / 2, budget, params.get("cap", True))
     elif kind == "loft":
         verts, faces = loft(params["profiles"], budget, params.get("cap", True))
     else:
