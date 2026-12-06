@@ -35,5 +35,18 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             g.revolve([(0,0),(0,1)])
 
+    def test_straight_curve(self):
+        self.assertEqual(len(g.bezier_profile([[(1,0),(1,1),(1,2),(1,3)]], .01)),2)
+    def test_curved_profile(self):
+        curve = [[(1,0),(3,1),(3,2),(1,3)]]
+        coarse = g.bezier_profile(curve,.1)
+        fine = g.bezier_profile(curve,.001)
+        self.assertGreater(len(fine),len(coarse))
+        self.assertEqual(fine[0],(1,0))
+        self.assertEqual(fine[-1],(1,3))
+    def test_curve_budget(self):
+        with self.assertRaises(ValueError):
+            g.bezier_profile([[(1,0),(3,1),(3,2),(1,3)]], .00001, max_points=3)
+
 if __name__ == '__main__':
     unittest.main()
