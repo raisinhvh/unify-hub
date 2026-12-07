@@ -12,7 +12,7 @@ Packs in this repository:
 | Figma | Design | 12 |
 | Imaging | Media | 19 |
 | Premiere | Media | 26 |
-| Roblox | Studio | 25 |
+| Roblox | Studio | 28 |
 | Sound | Media | 13 |
 
 Tool counts are in `index.json`. Every pack ships `pack.ts` and its `README.md`; packs that need setup also
