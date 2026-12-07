@@ -7,13 +7,9 @@
 		"turntable_camera.py",
 		"bevel_and_weighted_normals.py",
 		"game_ready_cleanup.py",
-		"smart_geometry.py",
-		"native_sweep.py",
 		"safe_mesh_repair.py",
-		"pbr_material.py",
 		"scene_insight.py",
-		"spatial_layout.py",
-		"surface_probe.py"
+		"spatial_layout.py"
 	],
 	"steps": [
 		{
