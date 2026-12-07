@@ -121,6 +121,30 @@ function dropPlace(session: string, place: Place): void {
     }
     state.places.delete(session);
 }
+/**
+ * Forget the playtest sessions of an edit place once its edit plugin reports edit mode. A test session
+ * otherwise looks alive for 35s after its last poll and blocks copies into the place. A test that is really
+ * still running polls again within seconds and registers anew, so this never hides a live test for long.
+ */
+function forgetTests(place: Place): void {
+    for (const [session, item] of state.places) {
+        if (item.role !== 'test') continue;
+        const own = item.parent === place.session;
+        const unowned = !item.parent && item.name === place.name && item.placeId === place.placeId;
+        if (own || unowned) dropPlace(session, item);
+    }
+}
+/** Forget an edit place whose Studio process is known to be gone (and its tests) instead of waiting 35s. */
+function forgetPlace(place: Place): void {
+    forgetTests(place);
+    dropPlace(place.session, place);
+    for (const [id, pending] of state.pending) if (pending.session === place.session) {
+        state.pending.delete(id);
+        clearTimeout(pending.timer);
+        pending.reject(new Error(`Roblox Studio session ${place.name} was closed.`));
+    }
+    updateStatus();
+}
 function prunePlaces(): void {
     const cutoff = Date.now() - 5 * 60_000;
     for (const [session, place] of state.places) if (place.lastSeen < cutoff && !isConnected(place)) dropPlace(session, place);
@@ -1319,12 +1343,16 @@ const SANDBOX_PROPERTIES: Record<string, string[]> = {
     MaterialService: ['Use2022Materials'],
 };
 
-/** Check the destination twice before any serialization; a running test must never receive edits. */
-async function requireEditMode(place: Place): Promise<void> {
-    const refusal = `${place.name} is play testing; copy again once it is back in edit mode — nothing was changed`;
-    if (testSessionFor(place)) throw new Error(refusal);
+/**
+ * Check the destination before any serialization; a running test must never receive edits. The edit plugin's
+ * own status (Studio's EditModeActive) decides: a test session seen in the last 35s may just be a test that
+ * already stopped, so it is forgotten once Studio reports edit mode.
+ */
+async function requireEditMode(place: Place, action = 'copy'): Promise<void> {
+    const refusal = `${place.name} is play testing; ${action} again once it is back in edit mode — nothing was changed`;
     const status = dataRecord(await command(place, 'playtest', { action: 'status' }, 10_000));
     if (status.running === true) throw new Error(refusal);
+    forgetTests(place);
 }
 
 function requireSerialization(place: Place): void {
@@ -1867,6 +1895,9 @@ const pack: ToolpackDefinition = {
                             const { stdout } = await runProcess('powershell', ['-NoProfile', '-Command', `$p=Get-Process -Id ${sandbox.pid} -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'RobloxStudioBeta') { taskkill /PID ${sandbox.pid} /F; 'closed' } else { 'not running' }`]);
                             results.push(`${sandbox.name}: ${stdout.trim()}`);
                         } else results.push(`${sandbox.name}: no tracked PID; close the window manually`);
+                        // The process is gone, so drop its session now rather than listing it as connected for 35s.
+                        const sandboxPlace = [...state.places.values()].find(place => place.role === 'edit' && (place.session === sandbox.session || place.name === `Sandbox-${sandbox.name}.rbxlx`));
+                        if (sandboxPlace && sandbox.pid) forgetPlace(sandboxPlace);
                         state.sandboxes.delete(sandbox.name);
                         await rm(sandbox.file, { force: true });
                     }
@@ -1921,7 +1952,7 @@ const pack: ToolpackDefinition = {
                 const sandbox = state.sandboxes.get(name ?? '');
                 if (!sandbox?.session) throw new Error('Pass the name of a connected registered sandbox to refresh.');
                 const destination = resolvePlace({}, sandbox.session);
-                await requireEditMode(destination);
+                await requireEditMode(destination, 'refresh');
                 if (sandbox.phase.startsWith('forking') || sandbox.phase === 'datastores') throw new Error('Sandbox fork is already running.');
                 const source = args.from === undefined ? (() => { const main = connectedPlaces().filter(place => !place.name.startsWith('Sandbox-')); if (main.length !== 1) throw new Error('Pass from: exactly one non-sandbox place is required.'); return main[0]; })() : resolvePlace({}, stringArg(args, 'from', true));
                 const services = args.services === undefined ? REFRESH_SERVICES : stringArray(args.services);
@@ -1989,6 +2020,8 @@ const pack: ToolpackDefinition = {
                     }
                 }
                 const data = dataRecord(await command(place, 'playtest', sent, action === 'status' ? 10_000 : 40_000));
+                // Studio says edit mode, so the test's server session is gone even though it polled recently.
+                if (data.running === false) forgetTests(place);
                 if (action === 'start' && data.running === true) {
                     // The test's server copy of the plugin connects within a few seconds; stop works better once it has.
                     const until = Date.now() + 8_000;
