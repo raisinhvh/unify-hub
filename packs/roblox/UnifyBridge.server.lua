@@ -4,7 +4,7 @@ local RunService = game:GetService("RunService")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local LogService = game:GetService("LogService")
 -- Bump together with PROTOCOL_VERSION in roblox.ts whenever the command protocol changes.
-local PROTOCOL_VERSION = 3
+local PROTOCOL_VERSION = 4
 local DEFAULT_PORT = 34872
 local PLUGIN_LOADED_AT = os.clock()
 
@@ -756,7 +756,15 @@ local function playtestOperation(args)
 		if not settled then
 			error("Studio has not returned to edit mode since the last playtest. Wait a few seconds, or press Stop in Studio.", 0)
 		end
-		plugin:SetSetting("UnifyPendingTest", { session = sessionId, at = os.time(), mode = mode })
+		-- Plugin settings are one file shared by every Studio window, so the note names its place: a test
+		-- in another window must not adopt it.
+		plugin:SetSetting("UnifyPendingTest", {
+			session = sessionId,
+			at = os.time(),
+			mode = mode,
+			place = game.Name,
+			placeId = tostring(game.PlaceId),
+		})
 		playtestState = mode
 		playtestError = nil
 		local finished, failure = false, nil
@@ -1195,6 +1203,211 @@ local function blobOperation(args)
 	local offset = clampNumber(args.offset, 1, 1, #value + 1)
 	local length = clampNumber(args.length, 1048576, 1, 4194304)
 	return { data = string.sub(value, offset, offset + length - 1), total = #value }
+end
+
+-- Copies between places: serialize stores the instances as base64 in shared.__unifyBlob (Unify reads it
+-- with the blob op); deserialize downloads base64 that Unify holds and parents the copies.
+local SerializationService = game:GetService("SerializationService")
+local EncodingService = game:GetService("EncodingService")
+-- "$terrain" stands for a copy of all of Workspace.Terrain's voxels.
+local TERRAIN_PATH = "$terrain"
+-- Characters per download request.
+local DOWNLOAD_PIECE = 1000000
+
+-- Children a whole-container copy carries: not the camera, terrain (copied as "$terrain") or the
+-- singleton script containers under StarterPlayer, which must stay in place.
+local function copyableChildren(parent)
+	local children = {}
+	for _, child in ipairs(parent:GetChildren()) do
+		local skipped = not child.Archivable
+			or child:IsA("Camera")
+			or child:IsA("Terrain")
+			or child:IsA("StarterPlayerScripts")
+			or child:IsA("StarterCharacterScripts")
+		if not skipped then
+			table.insert(children, child)
+		end
+	end
+	return children
+end
+
+local function serializeOperation(args)
+	if type(args.key) ~= "string" then
+		error('serialize requires "key"', 0)
+	end
+	local instances = {}
+	local items = {}
+	-- childrenOf copies children by position, so same-named siblings each come along once.
+	if type(args.childrenOf) == "string" then
+		local container = resolvePath(args.childrenOf)
+		local children = copyableChildren(container)
+		local first = clampNumber(args.first, 1, 1, #children + 1)
+		local last = math.min(#children, first + clampNumber(args.count, 50, 1, 1000) - 1)
+		local parentPath = instancePath(container)
+		for index = first, last do
+			local child = children[index]
+			table.insert(instances, child)
+			table.insert(items, {
+				path = instancePath(child),
+				name = child.Name,
+				className = child.ClassName,
+				parent = parentPath,
+			})
+		end
+		if #instances == 0 then
+			return { key = args.key, length = 0, items = items, total = #children }
+		end
+		local bytes = SerializationService:SerializeInstancesAsync(instances)
+		local encoded = buffer.tostring(EncodingService:Base64Encode(bytes))
+		shared.__unifyBlob = shared.__unifyBlob or {}
+		shared.__unifyBlob[args.key] = encoded
+		return { key = args.key, length = #encoded, items = items, total = #children }
+	end
+	if type(args.paths) ~= "table" or #args.paths == 0 then
+		error('serialize requires a non-empty "paths" list or "childrenOf"', 0)
+	end
+	for _, path in ipairs(args.paths) do
+		local instance
+		local parentPath = ""
+		if path == TERRAIN_PATH then
+			local terrain = workspace.Terrain
+			local extents = terrain.MaxExtents
+			instance = terrain:CopyRegion(extents)
+			instance.Name = "Terrain"
+			-- A TerrainRegion does not remember where it came from; the paste needs this corner.
+			local corner = extents.Min
+			instance:SetAttribute("UnifyCorner", Vector3.new(corner.X, corner.Y, corner.Z))
+		else
+			instance = resolvePath(path)
+			if instance == game or instance.Parent == game then
+				error("Cannot copy " .. tostring(path) .. ": services and the game itself cannot be copied, copy their children instead", 0)
+			end
+			parentPath = instancePath(instance.Parent)
+		end
+		table.insert(instances, instance)
+		table.insert(items, {
+			path = path,
+			name = instance.Name,
+			className = instance.ClassName,
+			parent = parentPath,
+		})
+	end
+	local bytes = SerializationService:SerializeInstancesAsync(instances)
+	local encoded = buffer.tostring(EncodingService:Base64Encode(bytes))
+	shared.__unifyBlob = shared.__unifyBlob or {}
+	shared.__unifyBlob[args.key] = encoded
+	return { key = args.key, length = #encoded, items = items }
+end
+
+-- Fetches base64 text that Unify holds under key, in pieces.
+local function downloadBlob(key, length)
+	local code = parsePairing(pairingCode)
+	local pieces = {}
+	local received = 0
+	while received < length do
+		local response = HttpService:RequestAsync({
+			Url = baseUrl()
+				.. "/blob?key="
+				.. HttpService:UrlEncode(key)
+				.. "&offset="
+				.. tostring(received)
+				.. "&length="
+				.. tostring(math.min(DOWNLOAD_PIECE, length - received)),
+			Method = "GET",
+			Headers = { ["x-unify-token"] = code },
+		})
+		if response.StatusCode ~= 200 then
+			error("Unify answered the blob download with HTTP " .. tostring(response.StatusCode), 0)
+		end
+		if #response.Body == 0 then
+			break
+		end
+		table.insert(pieces, response.Body)
+		received += #response.Body
+	end
+	if received ~= length then
+		error("Downloaded " .. tostring(received) .. " of " .. tostring(length) .. " base64 characters", 0)
+	end
+	return table.concat(pieces)
+end
+
+local function deserializeOperation(args)
+	if ROLE == "client" then
+		error("deserialize cannot run on a playtest client (no HTTP access)", 0)
+	end
+	if type(args.key) ~= "string" or type(args.parents) ~= "table" then
+		error('deserialize requires "key" and "parents"', 0)
+	end
+	local length = tonumber(args.length)
+	if not length or length <= 0 then
+		error('deserialize requires a positive "length"', 0)
+	end
+	if IS_EDIT and playtestRunning() then
+		error("This place is play testing; nothing was changed. Copy again once it is back in edit mode.", 0)
+	end
+	-- Resolve every parent before changing anything, so a bad path leaves the place untouched.
+	local parents = {}
+	for index, path in ipairs(args.parents) do
+		parents[index] = if path == "" then nil else resolvePath(path)
+	end
+	local encoded = downloadBlob(args.key, length)
+	local bytes = EncodingService:Base64Decode(buffer.fromstring(encoded))
+	local copies = SerializationService:DeserializeInstancesAsync(bytes)
+
+	local recording = nil
+	if IS_EDIT then
+		recording = ChangeHistoryService:TryBeginRecording(
+			type(args.undoName) == "string" and args.undoName or "Unify copy",
+			type(args.undoName) == "string" and args.undoName or "Unify copy"
+		)
+	end
+	-- replace only removes what was there before this copy, never a sibling pasted a moment ago.
+	local previous = {}
+	if args.replace == true then
+		for _, parent in pairs(parents) do
+			if not previous[parent] then
+				previous[parent] = parent:GetChildren()
+			end
+		end
+	end
+	local paths = {}
+	local ok, failure = pcall(function()
+		for index, copy in ipairs(copies) do
+			if copy:IsA("TerrainRegion") then
+				local corner = copy:GetAttribute("UnifyCorner")
+				if typeof(corner) ~= "Vector3" then
+					error("The copied terrain has no UnifyCorner attribute", 0)
+				end
+				workspace.Terrain:PasteRegion(copy, Vector3int16.new(corner.X, corner.Y, corner.Z), true)
+				copy:Destroy()
+				table.insert(paths, instancePath(workspace.Terrain))
+			else
+				local parent = parents[index]
+				if not parent then
+					error("No parent given for copied " .. copy.Name, 0)
+				end
+				if args.replace == true then
+					for _, existing in ipairs(previous[parent]) do
+						if existing.Parent == parent and existing.Name == copy.Name and existing.ClassName == copy.ClassName then
+							existing:Destroy()
+						end
+					end
+				end
+				copy.Parent = parent
+				table.insert(paths, instancePath(copy))
+			end
+		end
+	end)
+	if recording then
+		ChangeHistoryService:FinishRecording(
+			recording,
+			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+		)
+	end
+	if not ok then
+		error(tostring(failure), 0)
+	end
+	return { paths = paths }
 end
 
 -- BEGIN Unify CAPTURE VIEW
@@ -2004,6 +2217,10 @@ local function executeCommand(command)
 		return setSourceOperation(args)
 	elseif command.op == "blob" then
 		return blobOperation(args)
+	elseif command.op == "serialize" then
+		return serializeOperation(args)
+	elseif command.op == "deserialize" then
+		return deserializeOperation(args)
 	end
 	error("Unknown op: " .. tostring(command.op), 0)
 end
@@ -2096,7 +2313,14 @@ if ROLE == "server" then
 		parent = testArgs.unifySession
 	else
 		local pending = plugin:GetSetting("UnifyPendingTest")
-		if type(pending) == "table" and type(pending.session) == "string" and os.time() - (tonumber(pending.at) or 0) < 120 then
+		-- Every Studio window shares this note; only adopt one left by this place's own edit session.
+		if
+			type(pending) == "table"
+			and type(pending.session) == "string"
+			and os.time() - (tonumber(pending.at) or 0) < 120
+			and pending.place == game.Name
+			and pending.placeId == tostring(game.PlaceId)
+		then
 			parent = pending.session
 		end
 	end

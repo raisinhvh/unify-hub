@@ -2,6 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readdir } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 
 interface ToolpackContext { log(message: string): void; status(text: string): void; dataDir: string }
@@ -36,6 +39,7 @@ interface Place {
     inflight?: { id: number; op: string; since: number };
 }
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; session: string }
+interface Sandbox { name: string; file: string; pid?: number; session?: string; phase: string; errors: string[]; warnings: string[]; closed?: boolean }
 interface State {
     server?: Server;
     ctx?: ToolpackContext;
@@ -46,18 +50,20 @@ interface State {
     nextId: number;
     places: Map<string, Place>;
     pending: Map<number, Pending>;
+    blobs: Map<string, string>;
+    sandboxes: Map<string, Sandbox>;
 }
 
 const DEFAULT_PORT = 34872;
 /** Bump together with PROTOCOL_VERSION in UnifyBridge.server.lua whenever the command protocol changes. */
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 /** Unify cuts tool calls off at 60s; every Studio command finishes or fails before this. */
 const CALL_BUDGET_MS = 55_000;
 const MAX_QUEUED = 8;
 
 const state: State = {
     code: '', port: DEFAULT_PORT, lastStatus: '', nextId: 1,
-    places: new Map(), pending: new Map(),
+    places: new Map(), pending: new Map(), blobs: new Map(), sandboxes: new Map(),
 };
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -92,21 +98,17 @@ function isConnected(place: Place, now = Date.now()): boolean {
 }
 function connectedPlaces(): Place[] { return [...state.places.values()].filter(place => place.role === 'edit' && isConnected(place)); }
 /**
- * The playtest server session for an edit place: the one it started, else an unclaimed one in the same place
- * (by place id, then name), else the only unclaimed one that no other edit place matches. Tests started from
- * Studio's own Play button carry no parent, and unpublished places all have place id 0.
+ * Route tests only to an edit session with both the same name and place id. A sandbox shares
+ * the main game's place id but never its name; manually started tests have no parent session.
  */
 function testSessionFor(place: Place): Place | undefined {
     // Newest first: a test that just ended keeps looking alive for a while, and a stop sent to it would hang.
     const tests = [...state.places.values()].filter(item => item.role === 'test' && Date.now() - item.lastSeen < 35_000)
         .sort((a, b) => b.lastSeen - a.lastSeen);
-    const own = tests.find(item => item.parent === place.session);
+    const matching = tests.filter(item => item.name === place.name && item.placeId === place.placeId);
+    const own = matching.find(item => item.parent === place.session);
     if (own) return own;
-    const edits = connectedPlaces();
-    const unclaimed = tests.filter(item => !edits.some(edit => edit.session === item.parent));
-    const samePlace = (edit: Place, test: Place): boolean => edit.placeId !== '0' && edit.placeId !== '' ? test.placeId === edit.placeId : test.name === edit.name;
-    return unclaimed.find(item => samePlace(place, item))
-        ?? (unclaimed.length === 1 && !edits.some(edit => edit !== place && samePlace(edit, unclaimed[0])) ? unclaimed[0] : undefined);
+    return matching.find(item => !item.parent || !connectedPlaces().some(edit => edit.session === item.parent));
 }
 function dropPlace(session: string, place: Place): void {
     for (const waiter of place.waiters.splice(0)) { waiter.closed = true; clearTimeout(waiter.timer); if (!waiter.res.destroyed && !waiter.res.writableEnded) { waiter.res.writeHead(204); waiter.res.end(); } }
@@ -189,6 +191,19 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     let url: URL;
     try { url = new URL(req.url ?? '/', `http://${host}`); }
     catch { json(res, 400, { error: 'invalid request URL' }); return; }
+
+    if (req.method === 'GET' && url.pathname === '/blob') {
+        const text = state.blobs.get(url.searchParams.get('key') ?? '');
+        if (text === undefined) { json(res, 404, { error: 'blob not found' }); return; }
+        const offset = Number(url.searchParams.get('offset'));
+        const length = Number(url.searchParams.get('length'));
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > 4_194_304) {
+            json(res, 400, { error: 'invalid blob offset or length' }); return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(text.slice(offset, offset + length));
+        return;
+    }
 
     if (req.method === 'GET' && url.pathname === '/ping') {
         refreshPlace(url);
@@ -288,13 +303,13 @@ function command(place: Place, op: string, args: Record<string, unknown>, timeou
     });
 }
 
-function resolvePlace(args: Record<string, unknown>): Place {
+function resolvePlace(args: Record<string, unknown>, selector?: string): Place {
     prunePlaces();
     const places = connectedPlaces();
     const noConnection = `Roblox Studio is not connected. In Studio open the 'Unify Bridge' plugin widget, enter the pairing code (${state.code}) and make sure HTTP requests are allowed.`;
     const label = (place: Place): string => `${place.name} (placeId: ${place.placeId}, session: ${place.session})`;
     if (!places.length) throw new Error(noConnection);
-    const requested = stringArg(args, 'place');
+    const requested = selector ?? stringArg(args, 'place');
     if (requested !== undefined) {
         let matches = places.filter(place => place.session === requested);
         if (!matches.length) matches = places.filter(place => place.name.toLowerCase() === requested.toLowerCase());
@@ -1098,9 +1113,28 @@ return table.unpack(inserted)`);
 
 interface AnimationFile {
     format: string;
+    /** 1 (or absent) or 2. Version 2 adds authored keys, easing, markers, loop and priority. */
+    version?: number;
     bones: Array<{ name: string; parent: string | null; rest: number[]; offset: number }>;
-    animations: Array<{ name: string; fps: number; times: number[]; tracks: Record<string, number[]> }>;
+    animations: Array<{
+        name: string; fps: number; times: number[]; tracks: Record<string, number[]>;
+        /** "authored": only some bones are keyed; "sampled" (v1 default): every bone at every time. */
+        keys?: 'authored' | 'sampled';
+        /** Authored only: false means the bone has no authored key at that time. */
+        keyed?: Record<string, boolean[]>;
+        /** Easing of the segment leaving each key: "Linear", "Constant" or "<Style>/<Direction>". */
+        easing?: Record<string, string[]>;
+        markers?: Array<{ name: string; time: number; value?: string }>;
+        loop?: boolean;
+        priority?: string;
+    }>;
 }
+
+type Animation = AnimationFile['animations'][number];
+
+const ANIMATION_PRIORITIES = ['Core', 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4'];
+const EASING_STYLES = ['Linear', 'Constant', 'Cubic', 'CubicV2', 'Elastic', 'Bounce'];
+const EASING_DIRECTIONS = ['In', 'Out', 'InOut'];
 
 type Mat3 = number[];
 
@@ -1141,6 +1175,8 @@ function transpose(m: Mat3): Mat3 { return [m[0], m[3], m[6], m[1], m[4], m[7], 
 
 function readAnimationFile(raw: unknown): AnimationFile {
     if (!isRecord(raw) || raw.format !== 'unify-animation' || !Array.isArray(raw.bones) || !Array.isArray(raw.animations)) throw new Error('file is not a unify-animation JSON file (create one with blender_export_animation).');
+    const version = raw.version ?? 1;
+    if (version !== 1 && version !== 2) throw new Error(`unify-animation version ${String(version)} is not supported (this importer reads versions 1 and 2).`);
     return raw as unknown as AnimationFile;
 }
 
@@ -1161,6 +1197,70 @@ function poseFrames(file: AnimationFile, animation: AnimationFile['animations'][
         }
         return out;
     });
+}
+
+/**
+ * One C1 easing value, normalized to what BUILD_KFS parses ("Linear" when the key has none).
+ * Plain "Constant" becomes "Constant/Out": measured on the Animator, Constant+Out holds the key's value
+ * until the next key (stepped, like Blender CONSTANT) while Constant+In snaps to the next key's value at once.
+ */
+function poseEasing(value: unknown, bone: string, key: number): string {
+    if (value === undefined) return 'Linear';
+    if (typeof value === 'string') {
+        const parts = value.split('/');
+        if (parts.length === 1 && parts[0] === 'Linear') return 'Linear';
+        if (parts.length === 1 && parts[0] === 'Constant') return 'Constant/Out';
+        if (parts.length === 2 && EASING_STYLES.includes(parts[0]) && EASING_DIRECTIONS.includes(parts[1])) return value;
+    }
+    throw new Error(`easing for ${bone} at key ${key} must be "Linear", "Constant" or "<Style>/<Direction>" (got ${JSON.stringify(value)}).`);
+}
+
+/** v2 pose details: omitted poses (keyed=false, authored files only) and the easing leaving each key. */
+function poseExtras(file: AnimationFile, animation: Animation): { omit?: boolean[][]; easing?: string[][] } {
+    const keyed = animation.keys === 'authored' ? animation.keyed : undefined;
+    const omitted = keyed ? animation.times.map((_, key) => file.bones.map(bone => keyed[bone.name]?.[key] === false)) : undefined;
+    const easing = animation.easing ? animation.times.map((_, key) => file.bones.map(bone => poseEasing(animation.easing?.[bone.name]?.[key], bone.name, key))) : undefined;
+    return {
+        ...(omitted?.some(row => row.some(Boolean)) ? { omit: omitted } : {}),
+        ...(easing?.some(row => row.some(value => value !== 'Linear')) ? { easing } : {}),
+    };
+}
+
+/** Timeline markers from the file, in file order; undefined when the animation has none. */
+function animationMarkers(animation: Animation): Array<{ name: string; time: number; value: string }> | undefined {
+    if (!Array.isArray(animation.markers) || !animation.markers.length) return undefined;
+    return animation.markers.map((marker, index) => {
+        if (!isRecord(marker) || typeof marker.name !== 'string' || typeof marker.time !== 'number' || !Number.isFinite(marker.time) || marker.time < 0) throw new Error(`markers[${index}] needs a name and a time in seconds (0 or more).`);
+        return { name: marker.name, time: marker.time, value: typeof marker.value === 'string' ? marker.value : '' };
+    });
+}
+
+/** Args beat the file, the file beats the old defaults; checks the file's priority name too. */
+function animationPlayback(animation: Animation, loopArg: boolean | undefined, priorityArg: string | undefined): { loop: boolean; priority: string } {
+    const loop = loopArg ?? animation.loop ?? false;
+    const priority = priorityArg ?? animation.priority ?? 'Action';
+    if (!ANIMATION_PRIORITIES.includes(priority)) throw new Error(`priority "${priority}" of ${animation.name} is not an AnimationPriority (${ANIMATION_PRIORITIES.join(', ')}).`);
+    return { loop, priority };
+}
+
+interface PoseBone { name: string; parent: number }
+
+/**
+ * The JSON chunk BUILD_KFS turns into a KeyframeSequence. Version 1 files produce exactly the old fields;
+ * omit, easing, markers and fps only appear when the file has them.
+ */
+function buildAnimationSpec(file: AnimationFile, animation: Animation, space: string, studsPerMeter: number, bones: PoseBone[], playback: { loop: boolean; priority: string; parent: string; rootPose: string; upload: boolean }): { spec: Record<string, unknown>; omittedPoses: number; markers: number } {
+    const extras = poseExtras(file, animation);
+    const markers = animationMarkers(animation);
+    const spec: Record<string, unknown> = {
+        name: animation.name, parent: playback.parent, root: playback.rootPose,
+        loop: playback.loop, priority: playback.priority, upload: playback.upload, bones, times: animation.times,
+        frames: poseFrames(file, animation, space, studsPerMeter),
+    };
+    if (extras.omit) spec.omit = extras.omit;
+    if (extras.easing) spec.easing = extras.easing;
+    if (markers) { spec.markers = markers; spec.fps = animation.fps; }
+    return { spec, omittedPoses: extras.omit?.flat().filter(Boolean).length ?? 0, markers: markers?.length ?? 0 };
 }
 
 /** Studs per meter measured from Bone instances in the imported rig that share names with the exported bones. */
@@ -1208,6 +1308,180 @@ async function receiveBlob(place: Place, key: string, length: number): Promise<B
     return Buffer.from(text, 'base64');
 }
 
+const runProcess = promisify(execFile);
+const SANDBOX_SERVICES = ['Workspace', 'Lighting', 'MaterialService', 'ReplicatedFirst', 'ReplicatedStorage', 'ServerScriptService', 'ServerStorage', 'StarterGui', 'StarterPack', 'StarterPlayer', 'Teams', 'SoundService'];
+const REFRESH_SERVICES = ['ReplicatedFirst', 'ReplicatedStorage', 'ServerScriptService', 'StarterPlayer', 'StarterGui'];
+const SANDBOX_PROPERTIES: Record<string, string[]> = {
+    Lighting: ['Ambient', 'Brightness', 'ClockTime', 'ColorShift_Bottom', 'ColorShift_Top', 'EnvironmentDiffuseScale', 'EnvironmentSpecularScale', 'ExposureCompensation', 'FogColor', 'FogEnd', 'FogStart', 'GeographicLatitude', 'GlobalShadows', 'OutdoorAmbient', 'ShadowSoftness', 'Technology'],
+    Workspace: ['Gravity', 'FallenPartsDestroyHeight', 'AirDensity', 'GlobalWind'],
+    Terrain: ['WaterColor', 'WaterReflectance', 'WaterTransparency', 'WaterWaveSize', 'WaterWaveSpeed', 'Decoration', 'GrassLength'],
+    StarterPlayer: ['CharacterWalkSpeed', 'CharacterJumpPower', 'CharacterJumpHeight', 'CharacterUseJumpPower', 'CameraMaxZoomDistance', 'CameraMinZoomDistance', 'AutoJumpEnabled', 'LoadCharacterAppearance'],
+    MaterialService: ['Use2022Materials'],
+};
+
+/** Check the destination twice before any serialization; a running test must never receive edits. */
+async function requireEditMode(place: Place): Promise<void> {
+    const refusal = `${place.name} is play testing; copy again once it is back in edit mode — nothing was changed`;
+    if (testSessionFor(place)) throw new Error(refusal);
+    const status = dataRecord(await command(place, 'playtest', { action: 'status' }, 10_000));
+    if (status.running === true) throw new Error(refusal);
+}
+
+function requireSerialization(place: Place): void {
+    if (place.protocol < 4) throw new Error(`The Unify Bridge plugin in ${place.name} is outdated; rerun the Roblox toolpack setup (reinstall the plugin) and reopen Studio.`);
+}
+
+/**
+ * What one serialize call copies: explicit instance paths, or a range of a container's children. Ranges go by
+ * position, so same-named siblings (dozens of "Part"s in Workspace) each come along once.
+ */
+type SerializeRequest = { paths: string[] } | { childrenOf: string; first: number; count: number };
+
+/** Transport one bounded batch through the source blob and the authenticated local HTTP endpoint. */
+async function copyBatch(source: Place, destination: Place, request: SerializeRequest, parent?: string, replace = false): Promise<{ paths: string[]; total: number }> {
+    requireSerialization(source);
+    requireSerialization(destination);
+    await requireEditMode(destination);
+    const key = `copy-${Date.now()}-${randomInt(1_000_000_000)}`;
+    const metadata = dataRecord(await command(source, 'serialize', { ...request, key }, 45_000));
+    const items = Array.isArray(metadata.items) ? metadata.items.map(dataRecord) : [];
+    const total = typeof metadata.total === 'number' ? metadata.total : items.length;
+    if (typeof metadata.length !== 'number' || ('paths' in request && items.length !== request.paths.length)) throw new Error('Studio returned incomplete serialization metadata.');
+    if (!items.length) return { paths: [], total };
+    const bytes = await receiveBlob(source, key, metadata.length);
+    state.blobs.set(key, bytes.toString('base64'));
+    try {
+        await requireEditMode(destination);
+        const parents = items.map(item => parent ?? textValue(item, 'parent'));
+        const result = dataRecord(await command(destination, 'deserialize', { key, length: state.blobs.get(key)!.length, parents, replace, undoName: `Unify copy from ${source.name}` }, 45_000));
+        return { paths: stringArray(result.paths), total };
+    } finally {
+        state.blobs.delete(key);
+    }
+}
+
+/** Instances per serialize call when forking whole containers. */
+const FORK_BATCH = 25;
+
+/** Same filter as copyableChildren in UnifyBridge.server.lua: what a whole-container copy replaces. */
+const LUAU_CLEAR_CONTAINERS = `${LUAU_RESOLVE}
+for _, path in ipairs(game:GetService("HttpService"):JSONDecode(CONTAINERS)) do
+	local container = unifyResolve(path)
+	for _, child in ipairs(container:GetChildren()) do
+		local skipped = not child.Archivable
+			or child:IsA("Camera")
+			or child:IsA("Terrain")
+			or child:IsA("StarterPlayerScripts")
+			or child:IsA("StarterCharacterScripts")
+		if not skipped then
+			child:Destroy()
+		end
+	end
+end`;
+
+async function forkSandbox(source: Place, destination: Place, services: string[], sandbox: Sandbox): Promise<void> {
+    await requireEditMode(destination);
+    // FindService, not GetService: GetService would create a missing service in the user's place.
+    const existing = await luau(source, `local present = {}
+for _, name in ipairs(game:GetService("HttpService"):JSONDecode(${luaString(JSON.stringify(services))})) do
+	if game:FindService(name) then
+		table.insert(present, name)
+	end
+end
+return table.unpack(present)`);
+    const containers = existing.flatMap(service => service === 'StarterPlayer'
+        ? ['StarterPlayer', 'StarterPlayer/StarterPlayerScripts', 'StarterPlayer/StarterCharacterScripts']
+        : [service]);
+    // The sandbox's copies of these containers are replaced wholesale, so a refresh also drops deleted scripts.
+    await luau(destination, LUAU_CLEAR_CONTAINERS.replace('CONTAINERS', luaString(JSON.stringify(containers))));
+    for (const container of containers) {
+        let first = 1;
+        let total = Infinity;
+        while (first <= total) {
+            if (sandbox.closed) return;
+            sandbox.phase = `forking ${container} (${first - 1}/${Number.isFinite(total) ? total : '?'})`;
+            try {
+                const batch = await copyBatch(source, destination, { childrenOf: container, first, count: FORK_BATCH });
+                total = batch.total;
+            } catch (error) {
+                sandbox.errors.push(`${container} from ${first}: ${String(error)}`);
+                if (!Number.isFinite(total)) break;
+            }
+            first += FORK_BATCH;
+        }
+    }
+    if (existing.includes('Workspace') && !sandbox.closed) {
+        sandbox.phase = 'forking terrain';
+        try { await copyBatch(source, destination, { paths: ['$terrain'] }); }
+        catch (error) { sandbox.errors.push(`Terrain: ${String(error)}`); }
+    }
+    for (const service of services) {
+        const properties = SANDBOX_PROPERTIES[service];
+        if (!properties) continue;
+        const target = service === 'Terrain' ? 'workspace.Terrain' : `game:GetService(${luaString(service)})`;
+        try {
+            const [encoded] = await luau(source, `local object = ${target}\nlocal result = {}\nfor _, name in ipairs(game:GetService("HttpService"):JSONDecode(${luaString(JSON.stringify(properties))})) do\n local ok, value = pcall(function() return object[name] end)\n if ok then local kind = typeof(value)\n  if kind == "Color3" then result[name] = {kind, value.R, value.G, value.B}\n  elseif kind == "Vector3" then result[name] = {kind, value.X, value.Y, value.Z}\n  elseif kind == "EnumItem" then result[name] = {kind, tostring(value)}\n  elseif kind == "number" or kind == "boolean" or kind == "string" then result[name] = {kind, value} end\n end\nend\nreturn game:GetService("HttpService"):JSONEncode(result)`);
+            await luau(destination, `local object = ${target}\nlocal values = game:GetService("HttpService"):JSONDecode(${luaString(encoded ?? '{}')})\nfor name, spec in pairs(values) do pcall(function()\n local kind = spec[1]\n if kind == "Color3" then object[name] = Color3.new(spec[2], spec[3], spec[4])\n elseif kind == "Vector3" then object[name] = Vector3.new(spec[2], spec[3], spec[4])\n elseif kind == "EnumItem" then local enumName, itemName = string.match(spec[2], "^Enum%.([^.]+)%.(.+)$"); object[name] = Enum[enumName][itemName]\n else object[name] = spec[2] end\nend) end`);
+        } catch (error) { sandbox.errors.push(`${service} properties: ${String(error)}`); }
+    }
+    if (services.includes('Workspace')) {
+        try { await forkSandboxPropertiesTerrain(source, destination); }
+        catch (error) { sandbox.errors.push(`Terrain properties: ${String(error)}`); }
+    }
+}
+
+async function forkSandboxPropertiesTerrain(source: Place, destination: Place): Promise<void> {
+    const names = SANDBOX_PROPERTIES.Terrain;
+    const [encoded] = await luau(source, `local t = workspace.Terrain; local r = {}\nfor _, n in ipairs(game:GetService("HttpService"):JSONDecode(${luaString(JSON.stringify(names))})) do local ok,v = pcall(function() return t[n] end); if ok then local k=typeof(v); if k=="Color3" then r[n]={k,v.R,v.G,v.B} elseif k=="number" or k=="boolean" then r[n]={k,v} end end end\nreturn game:GetService("HttpService"):JSONEncode(r)`);
+    await luau(destination, `local t=workspace.Terrain; local r=game:GetService("HttpService"):JSONDecode(${luaString(encoded ?? '{}')})\nfor n,v in pairs(r) do pcall(function() if v[1]=="Color3" then t[n]=Color3.new(v[2],v[3],v[4]) else t[n]=v[2] end end) end`);
+}
+
+// Studio keeps local recent files in HKCU\Software\Roblox\RobloxStudio\<userId>rbxRecentFiles_v03 as
+// "<i>name" / "<i>lastReadTime" pairs (0 = newest) plus rbxRecentFilesCount. Drop matching entries and
+// shift the rest down so sandbox files never show on the Studio start page.
+const RECENT_SANDBOX_PATTERN = '/sandboxes/Sandbox-[^/]*\\.rbxlx$';
+
+async function forgetRecentFiles(pattern: string = RECENT_SANDBOX_PATTERN): Promise<void> {
+    if (process.platform !== 'win32') return;
+    const script = `$pattern = '${pattern.replace(/'/g, "''")}'
+$root = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Roblox\\RobloxStudio')
+if (-not $root) { return }
+foreach ($subName in $root.GetSubKeyNames()) {
+    if ($subName -notlike '*rbxRecentFiles_v03') { continue }
+    $key = $root.OpenSubKey($subName, $true)
+    $count = [int]$key.GetValue('rbxRecentFilesCount', 0)
+    $kept = [System.Collections.Generic.List[int]]::new()
+    for ($index = 0; $index -lt $count; $index++) {
+        $name = $key.GetValue("$($index)name")
+        if ($name -and $name -notmatch $pattern) { $kept.Add($index) }
+    }
+    if ($kept.Count -eq $count) { $key.Close(); continue }
+    $entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($index in $kept) {
+        $time = $key.GetValue("$($index)lastReadTime", $null, 'DoNotExpandEnvironmentNames')
+        $kind = if ($null -ne $time) { $key.GetValueKind("$($index)lastReadTime") } else { $null }
+        $entries.Add(@($key.GetValue("$($index)name"), $time, $kind))
+    }
+    for ($index = 0; $index -lt $count; $index++) {
+        $key.DeleteValue("$($index)name", $false)
+        $key.DeleteValue("$($index)lastReadTime", $false)
+    }
+    $position = 0
+    foreach ($entry in $entries) {
+        $key.SetValue("$($position)name", $entry[0], 'String')
+        if ($null -ne $entry[1]) { $key.SetValue("$($position)lastReadTime", $entry[1], $entry[2]) }
+        $position++
+    }
+    $key.SetValue('rbxRecentFilesCount', $position, 'DWord')
+    $key.Close()
+}`;
+    try { await runProcess('powershell', ['-NoProfile', '-Command', script]); } catch { /* best effort: the recent list is cosmetic */ }
+}
+
+function sandboxReport(sandbox: Sandbox): string {
+    return `${sandbox.name} | session: ${sandbox.session ?? 'connecting'} | pid: ${sandbox.pid ?? 'unknown'} | ${sandbox.phase}${sandbox.errors.length ? ` | errors: ${sandbox.errors.join('; ')}` : ''}${sandbox.warnings.length ? ` | warnings: ${sandbox.warnings.join('; ')}` : ''}`;
+}
+
 const BUILD_KFS = `${LUAU_RESOLVE}${LUAU_BASE64}
 local spec = game:GetService("HttpService"):JSONDecode(table.concat(shared.__unifyAnim[KEY]))
 shared.__unifyAnim[KEY] = nil
@@ -1228,19 +1502,68 @@ for k, t in ipairs(spec.times) do
 		root.Parent = keyframe
 	end
 	local frame = spec.frames[k]
+	local omitted = spec.omit and spec.omit[k]
+	local present = {}
+	local needed = {}
+	for i = 1, #spec.bones do
+		present[i] = not (omitted and omitted[i])
+	end
+	-- An omitted bone with a present descendant keeps a placeholder pose so the child hierarchy stays valid.
+	for i = 1, #spec.bones do
+		if present[i] then
+			local ancestor = spec.bones[i].parent
+			while ancestor > 0 do
+				needed[ancestor] = true
+				ancestor = spec.bones[ancestor].parent
+			end
+		end
+	end
 	local poses = {}
 	for i, bone in ipairs(spec.bones) do
-		local o = (i - 1) * 7
-		local pose = Instance.new("Pose")
-		pose.Name = bone.name
-		pose.EasingStyle = Enum.PoseEasingStyle.Linear
-		pose.CFrame = CFrame.new(frame[o + 1], frame[o + 2], frame[o + 3], frame[o + 4], frame[o + 5], frame[o + 6], frame[o + 7])
-		poses[i] = pose
+		if present[i] or needed[i] then
+			local pose = Instance.new("Pose")
+			pose.Name = bone.name
+			-- Weight 0 makes this a hierarchy placeholder, not a key: the Animator interpolates across it.
+			pose.Weight = if present[i] then 1 else 0
+			pose.CFrame = CFrame.identity
+			if present[i] then
+				local o = (i - 1) * 7
+				pose.CFrame = CFrame.new(frame[o + 1], frame[o + 2], frame[o + 3], frame[o + 4], frame[o + 5], frame[o + 6], frame[o + 7])
+			end
+			local easing = spec.easing and spec.easing[k][i] or "Linear"
+			local slash = string.find(easing, "/", 1, true)
+			local style = if slash then string.sub(easing, 1, slash - 1) else easing
+			local direction = if slash then string.sub(easing, slash + 1) else "In"
+			pose.EasingStyle = Enum.PoseEasingStyle[style]
+			pose.EasingDirection = Enum.PoseEasingDirection[direction]
+			poses[i] = pose
+		end
 	end
 	for i, bone in ipairs(spec.bones) do
-		poses[i].Parent = if bone.parent > 0 then poses[bone.parent] else root
+		if poses[i] then
+			poses[i].Parent = if bone.parent > 0 then poses[bone.parent] else root
+		end
 	end
 	keyframe.Parent = kfs
+end
+for _, marker in ipairs(spec.markers or {}) do
+	local halfFrame = 0.5 / (spec.fps or 60)
+	local target = nil
+	for _, keyframe in ipairs(kfs:GetChildren()) do
+		if keyframe:IsA("Keyframe") and math.abs(keyframe.Time - marker.time) <= halfFrame then
+			target = keyframe
+			break
+		end
+	end
+	if not target then
+		target = Instance.new("Keyframe")
+		target.Time = marker.time
+		target.Parent = kfs
+	end
+	local keyframeMarker = Instance.new("KeyframeMarker")
+	keyframeMarker.Name = marker.name
+	keyframeMarker.Value = marker.value or ""
+	keyframeMarker.Parent = target
 end
 kfs.Parent = parent
 local encoded = ""
@@ -1496,11 +1819,115 @@ const pack: ToolpackDefinition = {
                 return places.map(place => {
                     let line = `${place.name} | placeId: ${place.placeId} | session: ${place.session} | last seen: ${Math.floor((Date.now() - place.lastSeen) / 1000)}s ago`;
                     if (place.inflight) line += ` | busy: ${place.inflight.op} (${Math.round((Date.now() - place.inflight.since) / 1000)}s), ${place.queue.length} queued`;
+                    if (place.name.startsWith('Sandbox-')) line += ' | sandbox';
                     if (place.protocol < PROTOCOL_VERSION) line += ' | plugin outdated: reinstall UnifyBridge.server.lua';
                     const test = testSessionFor(place);
                     if (test) line += test.client ? ' | playtest server and client connected' : ' | playtest server connected';
                     return line;
                 }).join('\n');
+            },
+        },
+        {
+            name: 'copy',
+            description: 'Copy instances between connected Studio places via serialization. Use a sandbox for heavy building or play tests while the user uses the main place; copy finished work back (each batch is one undo step). Never copy into a place that is play testing.',
+            inputSchema: { type: 'object', required: ['from', 'to', 'paths'], properties: { from: placeSchema(), to: placeSchema(), paths: { type: 'array', minItems: 1, items: { type: 'string' } }, parent: { type: 'string' }, replace: { type: 'boolean' } } },
+            async run(args) {
+                const source = resolvePlace({}, stringArg(args, 'from', true));
+                const destination = resolvePlace({}, stringArg(args, 'to', true));
+                if (source === destination) throw new Error('from and to must be different connected places.');
+                if (!Array.isArray(args.paths) || !args.paths.length || args.paths.some(path => typeof path !== 'string' || !path)) throw new Error('paths must be a nonempty array of instance paths.');
+                const parent = stringArg(args, 'parent');
+                const paths: string[] = [];
+                await requireEditMode(destination);
+                for (let index = 0; index < args.paths.length; index += 50) paths.push(...(await copyBatch(source, destination, { paths: args.paths.slice(index, index + 50) as string[] }, parent, args.replace === true)).paths);
+                return `Copied ${paths.length} instance(s) from ${source.name} to ${destination.name}: ${paths.join(', ')}. Each batch is one undo step.`;
+            },
+        },
+        {
+            name: 'sandbox',
+            description: 'Manage separate local Studio windows for agent building and play tests without blocking the user. Open forks the main place; edit scripts on disk as usual, then refresh to pick up synced script changes. Copy finished work back before closing. DataStores are the live game\'s; at most 3 sandboxes may be open.',
+            inputSchema: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['open', 'status', 'refresh', 'close', 'list'] }, name: { type: 'string' }, from: placeSchema(), services: { type: 'array', items: { type: 'string' } }, datastores: { type: 'boolean' } } },
+            async run(args, ctx) {
+                const action = stringArg(args, 'action', true);
+                if (!['open', 'status', 'refresh', 'close', 'list'].includes(action ?? '')) throw new Error('Invalid sandbox action.');
+                const name = stringArg(args, 'name');
+                const connected = connectedPlaces().filter(place => place.name.startsWith('Sandbox-'));
+                if (action === 'list' || action === 'status') {
+                    const registered = [...state.sandboxes.values()].filter(item => !name || item.name === name).map(sandboxReport);
+                    const unregistered = connected.filter(place => ![...state.sandboxes.values()].some(item => item.session === place.session || `Sandbox-${item.name}.rbxlx` === place.name)).map(place => `${place.name} | session: ${place.session} | unregistered; close its window manually`);
+                    return [...registered, ...unregistered].join('\n') || 'No sandboxes.';
+                }
+                if (action === 'close') {
+                    const targets = name === 'all' ? [...state.sandboxes.values()] : [state.sandboxes.get(name ?? '')].filter((item): item is Sandbox => !!item);
+                    if (!targets.length) return 'Sandbox not registered; close its Studio window manually (no tracked PID).';
+                    const results: string[] = [];
+                    for (const sandbox of targets) {
+                        sandbox.closed = true;
+                        if (sandbox.pid) {
+                            const { stdout } = await runProcess('powershell', ['-NoProfile', '-Command', `$p=Get-Process -Id ${sandbox.pid} -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'RobloxStudioBeta') { taskkill /PID ${sandbox.pid} /F; 'closed' } else { 'not running' }`]);
+                            results.push(`${sandbox.name}: ${stdout.trim()}`);
+                        } else results.push(`${sandbox.name}: no tracked PID; close the window manually`);
+                        state.sandboxes.delete(sandbox.name);
+                        await rm(sandbox.file, { force: true });
+                    }
+                    await forgetRecentFiles();
+                    return `${results.join('\n')}\nCopy anything you want to keep back before closing; sandbox-only work is not saved to the main place.`;
+                }
+                if (action === 'open') {
+                    if (state.sandboxes.size + connected.filter(place => ![...state.sandboxes.values()].some(item => `Sandbox-${item.name}.rbxlx` === place.name)).length >= 3) throw new Error('At most 3 Studio sandboxes may be open.');
+                    const chosen = (name ?? `agent${state.sandboxes.size + 1}`).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+                    if (!chosen || state.sandboxes.has(chosen) || connected.some(place => place.name === `Sandbox-${chosen}.rbxlx`)) throw new Error('Sandbox name is empty or already in use.');
+                    const source = args.from === undefined ? (() => { const main = connectedPlaces().filter(place => !place.name.startsWith('Sandbox-')); if (main.length !== 1) throw new Error('Pass from: exactly one non-sandbox source place is required.'); return main[0]; })() : resolvePlace({}, stringArg(args, 'from', true));
+                    requireSerialization(source);
+                    const folder = join(ctx.dataDir, 'sandboxes');
+                    await mkdir(folder, { recursive: true });
+                    const file = join(folder, `Sandbox-${chosen}.rbxlx`);
+                    await writeFile(file, '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n<Item class="Workspace" referent="RBX0"><Properties><string name="Name">Workspace</string></Properties></Item>\n</roblox>\n', 'utf8');
+                    const versions = join(process.env.LOCALAPPDATA ?? '', 'Roblox', 'Versions');
+                    const folders = (await readdir(versions, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => join(versions, entry.name));
+                    const executables = (await Promise.all(folders.map(async folder => { const exe = join(folder, 'RobloxStudioBeta.exe'); try { return { exe, time: (await stat(exe)).mtimeMs }; } catch { return undefined; } }))).filter((item): item is { exe: string; time: number } => !!item).sort((a, b) => b.time - a.time);
+                    if (!executables.length) throw new Error('RobloxStudioBeta.exe was not found in Roblox Versions.');
+                    const quote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
+                    const { stdout } = await runProcess('powershell', ['-NoProfile', '-Command', `(Start-Process -FilePath ${quote(executables[0].exe)} -ArgumentList ${quote(`\"${file}\"`)} -WindowStyle Minimized -PassThru).Id`]);
+                    const sandbox: Sandbox = { name: chosen, file, pid: Number(stdout.trim()), phase: 'connecting', errors: [], warnings: args.datastores === false ? [] : ["DataStores are the live game's"] };
+                    state.sandboxes.set(chosen, sandbox);
+                    const services = args.services === undefined ? SANDBOX_SERVICES : stringArray(args.services);
+                    void (async () => {
+                        try {
+                            const until = Date.now() + 180_000;
+                            let destination: Place | undefined;
+                            while (!sandbox.closed && Date.now() < until) {
+                                destination = connectedPlaces().find(place => place.name === `Sandbox-${chosen}.rbxlx`);
+                                if (destination) break;
+                                await new Promise(resolve => setTimeout(resolve, 500));
+                            }
+                            if (sandbox.closed) return;
+                            if (!destination) throw new Error('Sandbox Studio did not connect within 3 minutes.');
+                            sandbox.session = destination.session;
+                            await forgetRecentFiles();
+                            if (args.datastores !== false) {
+                                sandbox.phase = 'datastores';
+                                const [placeId, gameId] = await luau(source, 'return game.PlaceId, game.GameId');
+                                await luau(destination, `game:SetPlaceId(${Number(placeId)}); game:SetUniverseId(${Number(gameId)})`);
+                            }
+                            await forkSandbox(source, destination, services, sandbox);
+                            if (!sandbox.closed) sandbox.phase = sandbox.errors.length ? 'ready with errors' : 'ready';
+                        } catch (error) { sandbox.errors.push(String(error)); sandbox.phase = 'failed'; }
+                    })();
+                    const until = Date.now() + 45_000;
+                    while (!sandbox.session && sandbox.phase !== 'failed' && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 500));
+                    return `${sandboxReport(sandbox)}\nFork continues in the background; call sandbox status to follow it.`;
+                }
+                const sandbox = state.sandboxes.get(name ?? '');
+                if (!sandbox?.session) throw new Error('Pass the name of a connected registered sandbox to refresh.');
+                const destination = resolvePlace({}, sandbox.session);
+                await requireEditMode(destination);
+                if (sandbox.phase.startsWith('forking') || sandbox.phase === 'datastores') throw new Error('Sandbox fork is already running.');
+                const source = args.from === undefined ? (() => { const main = connectedPlaces().filter(place => !place.name.startsWith('Sandbox-')); if (main.length !== 1) throw new Error('Pass from: exactly one non-sandbox place is required.'); return main[0]; })() : resolvePlace({}, stringArg(args, 'from', true));
+                const services = args.services === undefined ? REFRESH_SERVICES : stringArray(args.services);
+                sandbox.phase = 'refreshing'; sandbox.errors = [];
+                void forkSandbox(source, destination, services, sandbox).then(() => { if (!sandbox.closed) sandbox.phase = sandbox.errors.length ? 'ready with errors' : 'ready'; }, error => { sandbox.errors.push(String(error)); sandbox.phase = 'failed'; });
+                return `${sandboxReport(sandbox)}\nRefresh continues in the background; call sandbox status.`;
             },
         },
         {
@@ -1988,7 +2415,7 @@ const pack: ToolpackDefinition = {
         },
         {
             name: 'import_animation',
-            description: 'Turn a unify-animation JSON file (from blender_export_animation) into KeyframeSequences in Studio and upload each as a group Animation asset. Runs as a background job; returns the result, or a job id for roblox_job_status if it takes longer than ~40s. Retrying while it runs returns the same job.',
+            description: 'Turn a unify-animation JSON file (from blender_export_animation) into KeyframeSequences in Studio and upload each as a group Animation asset. Reads version 2 files as well as version 1: authored keys (a bone not keyed at a time is omitted so Roblox interpolates across it), per-key easing, and timeline markers (KeyframeMarkers, with an empty Keyframe when no keyframe is within half a frame). loop and priority arguments override the values in the file. Runs as a background job; returns the result, or a job id for roblox_job_status if it takes longer than ~40s. Retrying while it runs returns the same job.',
             inputSchema: {
                 type: 'object', additionalProperties: false, required: ['file'], properties: {
                     place: placeSchema(),
@@ -2001,8 +2428,8 @@ const pack: ToolpackDefinition = {
                     space: { type: 'string', enum: ['bone', 'world'], default: 'bone', description: '"bone" matches Bones imported from the same FBX; "world" is for Motor6Ds whose C0/C1 have no rotation.' },
                     rig: { type: 'string', description: 'Studio path of the imported model, used to measure studsPerMeter from its Bones.' },
                     studsPerMeter: { type: 'number', exclusiveMinimum: 0, default: 1, description: 'Scale for translations; ignored when rig is measured.' },
-                    loop: { type: 'boolean', default: false },
-                    priority: { type: 'string', enum: ['Core', 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4'], default: 'Action' },
+                    loop: { type: 'boolean', description: 'Loop the animation. Overrides the file\'s loop value; default false.' },
+                    priority: { type: 'string', enum: ANIMATION_PRIORITIES, description: 'AnimationPriority. Overrides the file\'s priority value; default Action.' },
                     upload: { type: 'boolean', default: true },
                 },
             },
@@ -2011,8 +2438,8 @@ const pack: ToolpackDefinition = {
                 const file = readAnimationFile(JSON.parse(await readFile(path, 'utf8')));
                 const space = stringArg(args, 'space') ?? 'bone';
                 if (space !== 'bone' && space !== 'world') throw new Error('space must be bone or world.');
-                const priority = stringArg(args, 'priority') ?? 'Action';
-                if (!['Core', 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4'].includes(priority)) throw new Error('priority is not a valid AnimationPriority.');
+                const priorityArg = stringArg(args, 'priority');
+                const loopArg = typeof args.loop === 'boolean' ? args.loop : undefined;
                 const wanted = args.animations === undefined ? undefined : stringArray(args.animations);
                 const animations = file.animations.filter(animation => !wanted || wanted.includes(animation.name));
                 if (!animations.length) throw new Error(`No matching animations. The file has: ${file.animations.map(animation => animation.name).join(', ')}`);
@@ -2044,14 +2471,14 @@ const pack: ToolpackDefinition = {
 
                     for (const animation of animations) {
                         const blobKey = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-                        const spec = {
-                            name: animation.name, parent, root: rootPose,
-                            loop: args.loop === true, priority, upload, bones, times: animation.times,
-                            frames: poseFrames(file, animation, space, studsPerMeter),
-                        };
+                        const playback = animationPlayback(animation, loopArg, priorityArg);
+                        const { spec, omittedPoses, markers } = buildAnimationSpec(file, animation, space, studsPerMeter, bones, {
+                            parent, rootPose, upload, loop: playback.loop, priority: playback.priority,
+                        });
                         await sendChunks(place, blobKey, JSON.stringify(spec));
                         const [kfsPath, encodedLength] = await luau(place, BUILD_KFS.split('KEY').join(luaString(blobKey)));
-                        lines.push(`${animation.name}: KeyframeSequence ${kfsPath} (${animation.times.length} keyframes, ${bones.length} poses each).`);
+                        const keys = animation.keys === 'authored' ? 'authored' : 'sampled';
+                        lines.push(`${animation.name}: KeyframeSequence ${kfsPath} (${animation.times.length} keyframes (${keys}), ${omittedPoses} poses omitted, ${markers} markers).`);
                         const entry: Record<string, unknown> = { name: animation.name, keyframeSequence: kfsPath };
                         imported.push(entry);
                         if (!upload) continue;
